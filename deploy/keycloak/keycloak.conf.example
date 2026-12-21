@@ -1,0 +1,9 @@
+hostname=https://localhost:18443
+http-enabled=false
+https-certificate-file=/run/security/server.crt
+https-certificate-key-file=/run/security/server.key
+https-port=8443
+db=postgres
+db-username=keycloak
+db-url=jdbc:postgresql://security-db:5432/keycloak?sslmode=verify-full&sslrootcert=/run/security/db-ca.crt&sslcert=/run/security/db-client.crt&sslkey=/run/security/db-client.der
+cache=local
