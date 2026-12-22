@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Security lifecycle for already installed rootless Quadlets."""
+"""Rootless Security lifecycle management, Quadlet installation, and OpenBao unseal."""
 import argparse
 import base64
 from contextlib import contextmanager
@@ -16,26 +16,61 @@ import ssl
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from urllib import error, parse, request
 
 ROOT = Path(__file__).resolve().parents[1]
-UNITS = ("security-openbao.service", "security-keycloak.service", "security-db.service")
 HEALTH = "/v1/sys/health"
+DEFAULT_KEYCLOAK_IMAGE = "localhost/booeluo/security-keycloak:local"
+DEFAULT_CA_IMAGE = "localhost/booeluo/security-step-ca:local"
+ALLOWED_CONFIG_KEYS = frozenset({
+    "SECURITY_INSTANCE",
+    "SECURITY_VAULT_URL",
+    "SECURITY_VAULT_CA",
+    "SECURITY_VAULT_OPERATOR_CERT",
+    "SECURITY_VAULT_OPERATOR_KEY",
+    "SECURITY_VAULT_WORKLOADS",
+    "SECURITY_UNSEAL_DIR",
+    "SECURITY_GPG_HOME",
+    "SECURITY_GPG_FINGERPRINT",
+    "SECURITY_GPG_PUBLIC_KEY",
+    "SECURITY_OIDC_ISSUER",
+    "SECURITY_OIDC_CA",
+    "SECURITY_KEYCLOAK_IMAGE",
+    "SECURITY_CA_IMAGE",
+    "SECURITY_TMPDIR",
+    "SECURITY_LOG_LINES",
+    "SECURITY_READY_TIMEOUT",
+    "SECURITY_CORE_SOURCE",
+    "SECURITY_CORE_IMAGE",
+})
 
 
 class Failure(RuntimeError):
     pass
 
 
-def run(*argv, data=None):
+def validate_instance(name):
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", name):
+        raise Failure("instance name must match ^[a-z][a-z0-9-]{0,47}$")
+    return name
+
+
+def run(*argv, data=None, env=None, timeout=90):
     operation = argv[0]
     if shutil.which("rtk"):
         argv = ("rtk", "proxy", *argv)
-    proc = subprocess.run(argv, input=data, capture_output=True, timeout=90, check=False)
+    proc = subprocess.run(argv, input=data, capture_output=True, timeout=timeout, check=False, env=env)
     if proc.returncode:
         raise Failure(f"{operation} command failed")
     return proc.stdout
+
+
+def run_capture(*argv, data=None, env=None, timeout=90):
+    if shutil.which("rtk"):
+        argv = ("rtk", "proxy", *argv)
+    return subprocess.run(argv, input=data, capture_output=True, timeout=timeout, check=False, env=env)
 
 
 def protected_path(path, directory=False, create=False):
@@ -66,6 +101,32 @@ def protected_path(path, directory=False, create=False):
         elif not directory and info.st_nlink != 1:
             raise Failure("hard-linked protected files are not allowed")
     return path
+
+
+def load_config_file():
+    raw = os.getenv("SECURITY_CONFIG")
+    if not raw:
+        return
+    path = Path(raw)
+    if not path.is_absolute() or ".." in path.parts:
+        raise Failure("SECURITY_CONFIG must be an absolute path")
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        raise Failure("SECURITY_CONFIG must be an owned regular file")
+    if info.st_mode & 0o022:
+        raise Failure("SECURITY_CONFIG must not be group- or world-writable")
+    seen = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in stripped or any(ch in stripped for ch in ("'", '"', "\\", "`", "$")):
+            raise Failure("invalid line in SECURITY_CONFIG")
+        key, value = stripped.split("=", 1)
+        if key not in ALLOWED_CONFIG_KEYS or key in seen or not value:
+            raise Failure(f"unsupported or duplicate key in SECURITY_CONFIG: {key}")
+        seen.add(key)
+        os.environ.setdefault(key, value)
 
 
 def data_root():
@@ -134,7 +195,15 @@ def locked(directory):
 
 class GPG:
     def __init__(self):
-        self.home = protected_path(os.environ["SECURITY_GPG_HOME"], directory=True)
+        raw_home = os.environ.get("SECURITY_GPG_HOME")
+        if not raw_home:
+            raise Failure("SECURITY_GPG_HOME is not configured; supply an approved key provider")
+        home_path = Path(raw_home)
+        if not home_path.exists():
+            raise Failure(
+                "GPG home is missing (cold host restarts clear tmpfs); repopulate from an approved key provider"
+            )
+        self.home = protected_path(home_path, directory=True)
         if run("findmnt", "--target", str(self.home), "--noheadings", "--output", "FSTYPE").strip() != b"tmpfs":
             raise Failure("the GPG home must be on tmpfs")
         self.public = protected_path(os.environ["SECURITY_GPG_PUBLIC_KEY"]).read_bytes()
@@ -143,11 +212,20 @@ class GPG:
             raise Failure("configure an exact GPG recipient fingerprint")
         self.fingerprint = fingerprint
 
-    def command(self, *args, data):
+    def command(self, *args, data=b""):
         return run("gpg", "--homedir", str(self.home), "--batch", "--no-tty",
                    "--pinentry-mode", "error", *args, data=data)
 
+    def ensure_secret_key(self):
+        proc = run_capture("gpg", "--homedir", str(self.home), "--batch", "--no-tty",
+                           "--with-colons", "--list-secret-keys", self.fingerprint)
+        if proc.returncode != 0 or b"sec:" not in proc.stdout:
+            raise Failure(
+                "GPG secret key is not present in tmpfs GPG home; repopulate from an approved key provider"
+            )
+
     def preflight(self):
+        self.ensure_secret_key()
         # Verify the configured binary public key, not merely another key already in the keyring.
         listing = self.command("--with-colons", "--show-keys", data=self.public).decode().splitlines()
         fingerprints = [line.split(":")[9] for line in listing if line.startswith("fpr:")]
@@ -157,12 +235,25 @@ class GPG:
         canary = secrets.token_bytes(32)
         encrypted = self.command("--trust-model", "always", "--recipient", self.fingerprint,
                                  "--encrypt", data=canary)
-        if self.command("--decrypt", data=encrypted) != canary:
+        if self._decrypt_bytes(encrypted) != canary:
             raise Failure("GPG cannot retrieve the unattended decryption key")
         return base64.b64encode(self.public).decode()
 
+    def _decrypt_bytes(self, ciphertext):
+        self.ensure_secret_key()
+        proc = run_capture("gpg", "--homedir", str(self.home), "--batch", "--no-tty",
+                           "--pinentry-mode", "error", "--decrypt", data=ciphertext)
+        if proc.returncode != 0:
+            stderr = proc.stderr.decode("utf-8", errors="replace").lower()
+            if any(marker in stderr for marker in ("pinentry", "passphrase", "operation cancelled", "inappropriate ioctl")):
+                raise Failure(
+                    "GPG key requires interactive unlock or external key provider; unattended unseal is unavailable"
+                )
+            raise Failure("GPG decryption failed; inspect key provider and encrypted unseal records")
+        return proc.stdout
+
     def decrypt(self, ciphertext):
-        plaintext = self.command("--decrypt", data=base64.b64decode(ciphertext, validate=True))
+        plaintext = self._decrypt_bytes(base64.b64decode(ciphertext, validate=True))
         return plaintext.decode("ascii").strip()
 
 
@@ -271,6 +362,20 @@ def share_digest(shares):
     return hashlib.sha256(json.dumps(shares, separators=(",", ":")).encode()).hexdigest()
 
 
+def validate_ca_bundle(pem):
+    if "PRIVATE KEY" in pem:
+        raise Failure("workload trust file must contain certificates only")
+    blocks = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", pem, re.S)
+    if not blocks or len(blocks) > 8:
+        raise Failure("workload trust file must contain 1 to 8 CA certificates")
+    for block in blocks:
+        cert_bytes = (block + "\n").encode()
+        run("openssl", "x509", "-noout", "-checkend", "0", data=cert_bytes)
+        constraints = run("openssl", "x509", "-noout", "-ext", "basicConstraints", data=cert_bytes)
+        if b"CA:TRUE" not in constraints:
+            raise Failure("workload trust file must contain only CA certificates")
+
+
 def configured_workloads():
     path = os.getenv("SECURITY_VAULT_WORKLOADS")
     if not path:
@@ -299,12 +404,7 @@ def configured_workloads():
             raise Failure("workload token TTL must be bounded to at most one hour")
         ca = protected_path(item["ca_file"])
         pem = ca.read_text()
-        if "PRIVATE KEY" in pem or "-----BEGIN CERTIFICATE-----" not in pem:
-            raise Failure("workload trust file must contain certificates only")
-        run("openssl", "x509", "-in", str(ca), "-noout", "-checkend", "0")
-        constraints = run("openssl", "x509", "-in", str(ca), "-noout", "-ext", "basicConstraints")
-        if b"CA:TRUE" not in constraints:
-            raise Failure("workload trust file must start with a CA certificate")
+        validate_ca_bundle(pem)
         names.add(name)
         identities.add(identity)
         workloads.append((item | {"token_ttl": ttl, "token_max_ttl": maximum}, pem))
@@ -363,8 +463,15 @@ def ensure_vault(directory, vault, bootstrap):
     sync_directory(directory)
 
 
+def ready_timeout():
+    raw = os.getenv("SECURITY_READY_TIMEOUT", "90")
+    if not re.fullmatch(r"[1-9][0-9]{0,2}", raw) or int(raw) > 600:
+        raise Failure("SECURITY_READY_TIMEOUT must be 1..600 seconds")
+    return int(raw)
+
+
 def wait_for(probe, label):
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + ready_timeout()
     while True:
         try:
             return probe()
@@ -380,50 +487,383 @@ def oidc_ready():
     context = ssl.create_default_context(cafile=str(ca))
     client = request.build_opener(request.ProxyHandler({}), request.HTTPSHandler(context=context), NoRedirect())
     with client.open(issuer + "/.well-known/openid-configuration", timeout=5) as response:
-        if json.loads(response.read(65537)).get("issuer") != issuer:
-            raise Failure("Keycloak discovery issuer mismatch")
+        discovery = json.loads(response.read(65537))
+    if discovery.get("issuer") != issuer:
+        raise Failure("Keycloak discovery issuer mismatch")
+    jwks_uri = discovery.get("jwks_uri")
+    if not isinstance(jwks_uri, str) or not jwks_uri.startswith(issuer + "/"):
+        raise Failure("Keycloak discovery jwks_uri mismatch")
+    with client.open(jwks_uri, timeout=5) as response:
+        keys = json.loads(response.read(65537)).get("keys", [])
+    rs256_keys = [key for key in keys if key.get("kty") == "RSA" and key.get("use") == "sig"
+                  and key.get("alg") in (None, "RS256")]
+    if not rs256_keys:
+        raise Failure("Keycloak JWKS has no RS256 signing key")
+    return len(rs256_keys)
+
+
+def verify_rootless():
+    if os.geteuid() == 0 or any(os.getenv(key) for key in ("CONTAINER_HOST", "CONTAINER_CONNECTION", "DOCKER_HOST")):
+        raise Failure("Security requires local Rootless Podman")
+    if run("podman", "info", "--format", "{{.Host.Security.Rootless}}").strip() != b"true":
+        raise Failure("Security requires local Rootless Podman")
+
+
+def quadlet_paths(instance):
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    unit_root = config_home / "containers/systemd"
+    state_root = config_home / "containers/security-lifecycle"
+    destination = unit_root / instance
+    return unit_root, state_root, destination
+
+
+def is_managed(instance):
+    _, state_root, destination = quadlet_paths(instance)
+    if not destination.is_symlink():
+        return False
+    target = Path(os.readlink(destination))
+    return (
+        target.parent == state_root
+        and target.name.startswith(f"{instance}.")
+        and (destination / ".booeluo-security-lifecycle").is_file()
+    )
+
+
+def verify_owned_units(instance):
+    _, state_root, _ = quadlet_paths(instance)
+    for component, suffix in (
+        ("openbao", "openbao.container"),
+        ("keycloak", "keycloak.container"),
+        ("db", "db.container"),
+        ("step-ca", "step-ca.container"),
+        ("spiffe", "spiffe.container"),
+        ("ca-rotation", "ca-rotation.service"),
+    ):
+        unit = f"{instance}-{component}.service"
+        source = run_capture("systemctl", "--user", "show", "-p", "SourcePath", "--value", unit)
+        if source.returncode != 0:
+            raise Failure(f"cannot inspect unit {unit}")
+        source_path = source.stdout.decode().strip()
+        if not source_path:
+            load_state = run_capture("systemctl", "--user", "show", "-p", "LoadState", "--value", unit)
+            if load_state.stdout.decode().strip() != "not-found":
+                raise Failure(f"refusing to manage foreign unit {unit}")
+            continue
+        p = Path(source_path)
+        if not (p.parent.parent == state_root and p.parent.name.startswith(f"{instance}.")
+                and p.name == f"{instance}-{suffix}"
+                and (p.parent / ".booeluo-security-lifecycle").is_file()):
+            raise Failure(f"refusing to manage unit {unit} from another deployment")
+
+
+def verify_owned_containers(instance):
+    for component in ("openbao", "keycloak", "db", "step-ca", "spiffe"):
+        name = f"systemd-{instance}-{component}"
+        proc = run_capture("podman", "container", "exists", name)
+        if proc.returncode == 0:
+            owner = run("podman", "inspect", "--type", "container",
+                        "--format", '{{index .Config.Labels "io.booeluo.security.instance"}}', name).decode().strip()
+            if owner != instance:
+                raise Failure(f"refusing to replace foreign container {name}")
+        elif proc.returncode != 1:
+            raise Failure(f"cannot inspect container {name}")
+
+
+def discover_units(instance):
+    _, _, destination = quadlet_paths(instance)
+    managed = is_managed(instance)
+    components = []
+    for component in ("db", "keycloak", "openbao", "step-ca", "spiffe"):
+        unit = f"{instance}-{component}.service"
+        if managed:
+            if (destination / f"{instance}-{component}.container").is_file():
+                components.append((component, unit))
+        else:
+            load = run_capture("systemctl", "--user", "show", "-p", "LoadState", "--value", unit)
+            if load.returncode == 0 and load.stdout.decode().strip() not in ("", "not-found"):
+                components.append((component, unit))
+    if not components and instance == "security":
+        return [("db", "security-db.service"), ("keycloak", "security-keycloak.service"),
+                ("openbao", "security-openbao.service")]
+    return components
+
+
+def unit_state(unit):
+    proc = run_capture("systemctl", "--user", "is-active", unit)
+    state = proc.stdout.decode().strip() or "unknown"
+    return state
+
+
+def install_quadlets(instance, source_dir):
+    source = Path(source_dir).resolve(strict=True)
+    if not source.is_dir() or source.is_symlink():
+        raise Failure("--from must be a rendered Quadlet directory")
+    unit_root, state_root, destination = quadlet_paths(instance)
+    if (destination.exists() or destination.is_symlink()) and not is_managed(instance):
+        raise Failure(f"unmanaged Quadlet destination exists: {destination}")
+    verify_owned_units(instance)
+    verify_owned_containers(instance)
+    services = [
+        f"{instance}-{component}.service"
+        for component in ("db", "keycloak", "openbao", "step-ca", "spiffe")
+        if (source / f"{instance}-{component}.container").is_file()
+    ]
+    if not services:
+        raise Failure(f"no {instance}-*.container Quadlets found in {source}")
+    verify_env = os.environ.copy()
+    verify_env["QUADLET_UNIT_DIRS"] = str(source)
+    run("systemd-analyze", "--user", "--generators=true", "verify", *services, env=verify_env)
+    unit_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stage = Path(tempfile.mkdtemp(prefix=f"{instance}.", dir=state_root))
+    os.chmod(stage, 0o700)
+    pending = None
+    try:
+        for entry in source.iterdir():
+            if not entry.is_file() or entry.is_symlink():
+                raise Failure(f"unexpected entry in rendered Quadlet directory: {entry.name}")
+            target = stage / entry.name
+            shutil.copyfile(entry, target)
+            target.chmod(0o600)
+        marker = stage / ".booeluo-security-lifecycle"
+        marker.write_text(instance + "\n", encoding="utf-8")
+        marker.chmod(0o600)
+        pending = state_root / f".{instance}.{secrets.token_hex(6)}.link"
+        pending.symlink_to(stage)
+        os.replace(pending, destination)
+        pending = None
+        run("systemctl", "--user", "daemon-reload")
+        verify_owned_units(instance)
+        print(f"Installed Quadlets for {instance}: {', '.join(services)}")
+    except Exception:
+        if pending and pending.is_symlink():
+            pending.unlink(missing_ok=True)
+        if not (destination.is_symlink() and Path(os.readlink(destination)) == stage):
+            shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+
+def uninstall_quadlets(instance):
+    _, state_root, destination = quadlet_paths(instance)
+    if not destination.exists() and not destination.is_symlink():
+        return
+    if not is_managed(instance):
+        raise Failure(f"refusing to remove unmanaged Quadlet destination: {destination}")
+    verify_owned_units(instance)
+    units = [unit for _, unit in discover_units(instance)]
+    for unit in reversed(units):
+        run_capture("systemctl", "--user", "stop", unit)
+    destination.unlink()
+    if state_root.is_dir():
+        for entry in state_root.iterdir():
+            if entry.is_dir() and entry.name.startswith(f"{instance}.") and (entry / ".booeluo-security-lifecycle").is_file():
+                shutil.rmtree(entry)
+    run("systemctl", "--user", "daemon-reload")
+    print(f"Removed managed Quadlets for {instance}")
+
+
+def parse_containerfile_refs(containerfile):
+    refs = []
+    for line in containerfile.read_text(encoding="utf-8").splitlines():
+        match = re.match(r"^(?:ARG\s+[A-Z0-9_]+=|FROM\s+)(\S+@sha256:[0-9a-f]{64})", line.strip())
+        if match:
+            refs.append(match.group(1))
+    return list(dict.fromkeys(refs))
+
+
+def build_images():
+    verify_rootless()
+    kc_tag = os.getenv("SECURITY_KEYCLOAK_IMAGE", DEFAULT_KEYCLOAK_IMAGE)
+    ca_tag = os.getenv("SECURITY_CA_IMAGE", DEFAULT_CA_IMAGE)
+    kc_containerfile = ROOT / "deploy/keycloak/Containerfile"
+    ca_containerfile = ROOT / "deploy/pki/Containerfile"
+    for label, tag, containerfile, context_dir, timeout in (
+        ("Keycloak", kc_tag, kc_containerfile, ROOT / "deploy/keycloak", 600),
+        ("step-ca", ca_tag, ca_containerfile, ROOT / "deploy/pki", 300),
+    ):
+        for ref in parse_containerfile_refs(containerfile):
+            if run_capture("podman", "image", "exists", ref).returncode != 0:
+                raise Failure(f"missing local base image {ref}; pull the reviewed digest before make build")
+        proc = subprocess.run([
+            "podman", "build", "--network=none", "--pull=never", "--cap-drop=ALL",
+            "--security-opt=no-new-privileges", "-t", tag,
+            "-f", str(containerfile), str(context_dir),
+        ], timeout=timeout, check=False)
+        if proc.returncode != 0:
+            raise Failure(f"{label} image build failed")
+        image_id = run("podman", "image", "inspect", "--format", "{{.Id}}", tag).decode().strip()
+        print(f"Built {label} image: {tag} ({image_id})", flush=True)
+
+
+def run_tests():
+    verify_rootless()
+    tmpdir = Path(os.getenv("SECURITY_TMPDIR", "/tmp"))
+    if not tmpdir.is_dir() or run("findmnt", "--target", str(tmpdir), "--noheadings", "--output", "FSTYPE").strip() != b"tmpfs":
+        raise Failure(f"SECURITY_TMPDIR must be an existing tmpfs directory: {tmpdir}")
+    kc_ref = os.getenv("SECURITY_KEYCLOAK_IMAGE", DEFAULT_KEYCLOAK_IMAGE)
+    ca_ref = os.getenv("SECURITY_CA_IMAGE", DEFAULT_CA_IMAGE)
+    if run_capture("podman", "image", "exists", kc_ref).returncode != 0:
+        raise Failure(f"missing Keycloak image {kc_ref}; run make build first")
+    if run_capture("podman", "image", "exists", ca_ref).returncode != 0:
+        raise Failure(f"missing step-ca image {ca_ref}; run make build first")
+    kc_id = run("podman", "image", "inspect", "--format", "{{.Id}}", kc_ref).decode().strip()
+    ca_id = run("podman", "image", "inspect", "--format", "{{.Id}}", ca_ref).decode().strip()
+
+    for label, argv in (
+        ("Security acceptance", [sys.executable, "-B", str(ROOT / "tests/acceptance.py"),
+                                 "--tmpdir", str(tmpdir), "--keycloak-image", kc_id]),
+        ("PKI acceptance", [sys.executable, "-B", str(ROOT / "tests/pki_acceptance.py"),
+                            "--tmpdir", str(tmpdir), "--ca-image", ca_id, "--keycloak-image", kc_id]),
+    ):
+        print(f"=== Running {label} ===", flush=True)
+        proc = subprocess.run(argv, check=False)
+        if proc.returncode != 0:
+            raise Failure(f"{label} failed with exit code {proc.returncode}")
+
+    core_source = os.getenv("SECURITY_CORE_SOURCE")
+    core_image = os.getenv("SECURITY_CORE_IMAGE")
+    if core_source and core_image:
+        core_id = run("podman", "image", "inspect", "--format", "{{.Id}}", core_image).decode().strip()
+        print("=== Running Core interoperability acceptance ===", flush=True)
+        proc = subprocess.run([
+            sys.executable, "-B", str(ROOT / "tests/core_acceptance.py"),
+            "--tmpdir", str(tmpdir), "--core-source", core_source,
+            "--core-image", core_id, "--keycloak-image", kc_id,
+        ], check=False)
+        if proc.returncode != 0:
+            raise Failure(f"Core interoperability acceptance failed with exit code {proc.returncode}")
+
+
+def report_status(instance, components):
+    by_name = dict(components)
+    aggregate = True
+    if "openbao" in by_name:
+        svc = unit_state(by_name["openbao"])
+        try:
+            health = Vault().health()
+            ready = health["initialized"] and not health["sealed"]
+            print(f"OpenBao: unit={svc} initialized={health['initialized']} sealed={health['sealed']} "
+                  f"ready={'yes' if ready else 'no'}")
+            aggregate = aggregate and ready
+        except (Failure, OSError, ValueError, KeyError):
+            print(f"OpenBao: unit={svc} ready=no (listener unavailable)")
+            aggregate = False
+    if "db" in by_name:
+        svc = unit_state(by_name["db"])
+        ready = svc == "active"
+        print(f"IdentityDB: unit={svc} ready={'yes' if ready else 'no'}")
+        aggregate = aggregate and ready
+    if "keycloak" in by_name:
+        svc = unit_state(by_name["keycloak"])
+        try:
+            key_count = oidc_ready()
+            print(f"Keycloak: unit={svc} discovery=ready jwks_rs256_keys={key_count} ready=yes")
+        except (Failure, OSError, ValueError, KeyError):
+            print(f"Keycloak: unit={svc} discovery=unavailable ready=no")
+            aggregate = False
+    for extra, label in (("step-ca", "StepCA"), ("spiffe", "SpiffeHelper")):
+        if extra in by_name:
+            svc = unit_state(by_name[extra])
+            ready = svc == "active"
+            print(f"{label}: unit={svc} ready={'yes' if ready else 'no'}")
+            aggregate = aggregate and ready
+    print(f"Aggregate: {'ready' if aggregate else 'degraded'}")
+    return 0 if aggregate else 1
+
+
+def show_logs(instance, components):
+    raw_lines = os.getenv("SECURITY_LOG_LINES", "100")
+    if not re.fullmatch(r"[1-9][0-9]{0,3}", raw_lines):
+        raise Failure("SECURITY_LOG_LINES must be 1..9999")
+    units = [unit for _, unit in components]
+    if not units:
+        raise Failure(f"no installed units found for instance {instance}")
+    argv = ["journalctl", "--user", "--no-pager", "-n", raw_lines]
+    for unit in units:
+        argv += ["-u", unit]
+    proc = subprocess.run(argv, check=False)
+    return proc.returncode
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["up", "down", "restart", "status", "unseal"])
-    action = parser.parse_args().action
+    parser.add_argument(
+        "action",
+        choices=["build", "up", "down", "restart", "status", "logs", "test", "unseal",
+                 "install-quadlets", "uninstall-quadlets"],
+    )
+    parser.add_argument("--from", dest="source_dir", help="rendered Quadlet directory for install-quadlets")
+    parser.add_argument("--instance", help="Security instance name (defaults to SECURITY_INSTANCE or security)")
+    args = parser.parse_args()
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     try:
-        if os.geteuid() == 0 or any(os.getenv(key) for key in ("CONTAINER_HOST", "CONTAINER_CONNECTION")):
-            raise Failure("Security requires local Rootless Podman")
-        if run("podman", "info", "--format", "{{.Host.Security.Rootless}}").strip() != b"true":
-            raise Failure("Security requires local Rootless Podman")
+        load_config_file()
+        instance = validate_instance(args.instance or os.getenv("SECURITY_INSTANCE", "security"))
+        if args.action == "build":
+            build_images()
+            return 0
+        if args.action == "test":
+            run_tests()
+            return 0
+        verify_rootless()
+        if args.action == "install-quadlets":
+            if not args.source_dir:
+                raise Failure("install-quadlets requires --from <rendered-dir>")
+            install_quadlets(instance, args.source_dir)
+            return 0
+        if args.action == "uninstall-quadlets":
+            uninstall_quadlets(instance)
+            return 0
+
+        components = discover_units(instance)
+        units = [unit for _, unit in components]
+        if args.action == "logs":
+            return show_logs(instance, components)
+        if args.action == "status":
+            return report_status(instance, components)
+
         directory = data_root()
         with locked(directory):
-            if action in {"down", "restart"}:
-                run("systemctl", "--user", "stop", *UNITS)
-            if action == "down":
+            if args.action in {"down", "restart"}:
+                for unit in reversed(units):
+                    run_capture("systemctl", "--user", "stop", unit)
+            if args.action == "down":
                 return 0
-            if action == "status":
-                healthy = True
+            if args.action in {"up", "restart"}:
+                if not units:
+                    raise Failure(f"no installed Quadlet units found for instance {instance}")
+                # Start components independently so an outage in one does not prevent starting another.
+                start_errors = []
+                for _, unit in components:
+                    proc = run_capture("systemctl", "--user", "start", "--no-block", unit)
+                    if proc.returncode != 0:
+                        start_errors.append(unit)
+                if start_errors:
+                    raise Failure(f"failed to start units: {', '.join(start_errors)}")
+            if args.action == "unseal":
+                ensure_vault(directory, Vault(), bootstrap=False)
+                print("OpenBao: unsealed and instance verified")
+                return 0
+            by_name = dict(components)
+            vault_error = None
+            oidc_error = None
+            if "openbao" in by_name:
                 try:
-                    health = Vault().health()
-                    print(f"OpenBao: initialized={health['initialized']} sealed={health['sealed']}")
-                    healthy = health["initialized"] and not health["sealed"]
-                except (Failure, OSError, ValueError, KeyError):
-                    print("OpenBao: unavailable")
-                    healthy = False
+                    ensure_vault(directory, Vault(), bootstrap=True)
+                    print("OpenBao: unsealed and instance verified")
+                except Failure as exc:
+                    vault_error = exc
+                    print(f"OpenBao: failed ({exc})", file=sys.stderr)
+            if "keycloak" in by_name:
                 try:
-                    oidc_ready()
-                    print("Keycloak: discovery ready")
-                except (Failure, OSError, ValueError, KeyError):
-                    print("Keycloak: discovery unavailable")
-                    healthy = False
-                return 0 if healthy else 1
-            if action in {"up", "restart"}:
-                run("systemctl", "--user", "start", *UNITS)
-            ensure_vault(directory, Vault(), bootstrap=action != "unseal")
-            print("OpenBao: unsealed and instance verified")
-            if action != "unseal":
-                wait_for(oidc_ready, "Keycloak discovery")
-                print("Keycloak: discovery ready")
+                    key_count = wait_for(oidc_ready, "Keycloak discovery")
+                    print(f"Keycloak: discovery ready (jwks_rs256_keys={key_count})")
+                except Failure as exc:
+                    oidc_error = exc
+                    print(f"Keycloak: failed ({exc})", file=sys.stderr)
+            if vault_error or oidc_error:
+                raise vault_error or oidc_error
             return 0
     except (Failure, KeyError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
         message = str(exc) if isinstance(exc, Failure) else "check runtime paths, TLS and GPG configuration"

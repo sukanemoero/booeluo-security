@@ -1,6 +1,6 @@
 [Unit]
-Description=Refresh local Security certificates
-After=security-step-ca.service
+Description=Refresh local Security certificates (@INSTANCE@)
+After=@INSTANCE@-step-ca.service
 
 [Service]
 Type=oneshot

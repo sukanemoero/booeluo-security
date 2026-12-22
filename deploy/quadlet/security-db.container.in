@@ -1,11 +1,12 @@
 [Unit]
-Description=Booeluo Security Identity PostgreSQL
+Description=Booeluo Security Identity PostgreSQL (@INSTANCE@)
 
 [Container]
 Image=docker.io/library/postgres@sha256:c971265bf9c7e0a53d124a8d1d08ec8ced4d51476eba8ae119301a925f8b83f5
 Pull=never
-Network=security-identity.network
+Network=@INSTANCE@-identity.network
 NetworkAlias=security-db
+Label=io.booeluo.security.instance=@INSTANCE@
 User=999:999
 UserNS=keep-id:uid=999,gid=999
 ReadOnly=true
@@ -18,7 +19,7 @@ Environment=POSTGRES_PASSWORD_FILE=/run/security/bootstrap-password
 Environment=POSTGRES_INITDB_ARGS=--auth-local=peer --auth-host=scram-sha-256
 Volume=@DB_RUNTIME@:/run/security:ro,Z
 Volume=@DB_RUNTIME@/data:/var/lib/postgresql/data:rw,Z
-Volume=@REPO@/deploy/postgres/init-keycloak.sql:/docker-entrypoint-initdb.d/10-keycloak.sql:ro,Z
+Volume=@REPO@/deploy/postgres/init-keycloak.sql:/docker-entrypoint-initdb.d/10-keycloak.sql:ro,z
 Exec=postgres -c ssl=on -c ssl_cert_file=/run/security/server.crt -c ssl_key_file=/run/security/server.key -c ssl_ca_file=/run/security/client-ca.crt -c hba_file=/run/security/pg_hba.conf -c password_encryption=scram-sha-256
 PodmanArgs=--pids-limit=96 --memory=384m --cpus=1 --memory-swap=384m --ulimit=core=0:0
 

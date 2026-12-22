@@ -218,7 +218,9 @@ def current_generation(destination):
     return path.parent / target
 
 
-def reload_openbao(destination):
+def reload_openbao(destination, container="systemd-security-openbao"):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", container):
+        raise Failure("invalid OpenBao container name")
     marker = destination / ".openbao-reload"
     with locked(destination):
         generation_name = current_generation(destination).name
@@ -227,7 +229,7 @@ def reload_openbao(destination):
                 return
         except FileNotFoundError:
             pass
-        run("podman", "kill", "--signal=HUP", "systemd-security-openbao")
+        run("podman", "kill", "--signal=HUP", container)
         with tempfile.NamedTemporaryFile(mode="w", dir=destination, delete=False) as temp:
             temp.write(generation_name)
             temp.flush()
@@ -237,6 +239,7 @@ def reload_openbao(destination):
 def renew_identity(record, network):
     destination = Path(record["directory"])
     kind, identity = record["kind"], record["identity"]
+    container = record.get("openbao_container", "systemd-security-openbao")
     if kind not in {"client", "server"}:
         raise Failure("invalid renewal identity kind")
     previous = current_generation(destination)
@@ -251,13 +254,13 @@ def renew_identity(record, network):
     else:
         if kind == "server" and record.get("reload_openbao"):
             # Retry a failed signal even when the new leaf is already on disk.
-            reload_openbao(destination)
+            reload_openbao(destination, container)
         return
     if kind == "server":
         issue(Path(record["ca_state"]), destination, kind, identity,
               Path(record["server_provisioner_password"]), network)
         if record.get("reload_openbao"):
-            reload_openbao(destination)
+            reload_openbao(destination, container)
         return
     with generation(destination) as candidate:
         if current_generation(destination) != previous:
@@ -314,6 +317,7 @@ def main():
     reload_task = sub.add_parser("reload-openbao")
     reload_task.add_argument("--destination", type=Path, required=True)
     reload_task.add_argument("--identity", required=True)
+    reload_task.add_argument("--container", default="systemd-security-openbao")
     rotation = sub.add_parser("renew")
     rotation.add_argument("--config", type=Path, required=True)
     args = parser.parse_args()
@@ -332,7 +336,7 @@ def main():
             validate(args.source, args.kind, args.identity, spiffe=args.spiffe)
         elif args.action == "reload-openbao":
             validate(current_generation(args.destination), "server", args.identity)
-            reload_openbao(args.destination)
+            reload_openbao(args.destination, args.container)
         else:
             renew(args.config)
     except (Failure, KeyError, ValueError, OSError, subprocess.TimeoutExpired) as exc:

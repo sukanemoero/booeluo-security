@@ -1,13 +1,15 @@
 [Unit]
-Description=Booeluo Security Keycloak
-Requires=security-db.service
-After=security-db.service
+Description=Booeluo Security Keycloak (@INSTANCE@)
+Requires=@INSTANCE@-db.service
+After=@INSTANCE@-db.service
 
 [Container]
 Image=@KEYCLOAK_IMAGE_ID@
 Pull=never
-Network=security-identity.network
-PublishPort=127.0.0.1:18443:8443
+Network=@INSTANCE@-identity.network
+#@PLATFORM_NETWORK@
+PublishPort=127.0.0.1:@KEYCLOAK_PORT@:8443
+Label=io.booeluo.security.instance=@INSTANCE@
 User=1000:1000
 UserNS=keep-id:uid=1000,gid=1000
 ReadOnly=true
@@ -23,6 +25,7 @@ Environment=JAVA_OPTS_KC_HEAP=-XX:MaxRAMPercentage=60
 PodmanArgs=--pids-limit=256 --memory=1024m --cpus=2 --memory-swap=1024m --ulimit=core=0:0
 
 [Service]
+SuccessExitStatus=143
 Restart=on-failure
 RestartSec=5
 TimeoutStartSec=90
