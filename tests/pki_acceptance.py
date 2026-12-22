@@ -16,7 +16,7 @@ from acceptance import HTTP, Stack, check, command, create_ca, leaf, podman, por
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import pki
-from securityctl import Failure, Vault, configured_workloads
+from securityctl import Failure, Vault, configured_workloads, validate_ca_bundle
 from unittest.mock import patch
 
 ACTOR = "spiffe://security.example.internal/workload/worker"
@@ -168,6 +168,75 @@ def external_reload(stack, external, active, external_ca):
           "External-only OpenBao presents the rotated leaf and accepts workload cert login")
 
 
+def ca_rotation_overlap(stack):
+    ca_old = create_ca(stack.directory, "overlap-old-ca")
+    ca_new = create_ca(stack.directory, "overlap-new-ca")
+    overlap_pem = ca_old.with_suffix(".crt").read_text() + ca_new.with_suffix(".crt").read_text()
+    overlap_ca = stack.directory / "overlap-ca.crt"
+    write(overlap_ca, overlap_pem)
+    validate_ca_bundle(overlap_pem)
+    rejected(lambda: validate_ca_bundle(overlap_pem + ca_old.with_suffix(".key").read_text()))
+
+    vault = private(stack.directory, "overlap-vault")
+    server_src = private(stack.directory, "overlap-server-src")
+    leaf(server_src / "server", "vault", ca_old, "serverAuth", "IP:127.0.0.1")
+    shutil.copyfile(overlap_ca, server_src / "ca.crt")
+    (server_src / "ca.crt").chmod(0o600)
+    pki.activate(server_src, vault, "server", "127.0.0.1")
+
+    operator = private(stack.directory, "overlap-operator")
+    leaf(operator / "client", "operator", ca_new, "clientAuth", f"URI:{OTHER}")
+    worker_old = private(stack.directory, "overlap-worker-old")
+    leaf(worker_old / "client", "worker-old", ca_old, "clientAuth", f"URI:{ACTOR}")
+    worker_new = private(stack.directory, "overlap-worker-new")
+    leaf(worker_new / "client", "worker-new", ca_new, "clientAuth", f"URI:{ACTOR}")
+    rejected(lambda: validate_ca_bundle((worker_old / "client.crt").read_text()))
+
+    name, url = openbao(stack, vault, overlap_ca, port(), "overlap-vault")
+    op = http_client(url, overlap_ca, operator)
+    wait(lambda: op.json("/v1/sys/health", 501))
+    init = op.json("/v1/sys/init", data={"secret_shares": 1, "secret_threshold": 1})
+    unseal_key, root_token = init["keys_base64"][0], init["root_token"]
+    op.json("/v1/sys/unseal", data={"key": unseal_key})
+    wait(lambda: op.json("/v1/sys/health"))
+
+    config = stack.directory / "overlap-workloads.json"
+    write(config, json.dumps({"workloads": [
+        {"name": "overlap-worker", "uri_san": ACTOR, "ca_file": str(overlap_ca)},
+    ]}))
+    operator_setup(url, overlap_ca, operator, root_token, config)
+    op_tok = op.json("/v1/auth/cert/login", data={"name": "security-operator"})["auth"]["client_token"]
+    op.json("/v1/kv/data/overlap-worker", data={"data": {"value": "overlap-secret"}}, token=op_tok)
+
+    for label, client_dir in (("old-ca", worker_old), ("new-ca", worker_new)):
+        client = http_client(url, overlap_ca, client_dir)
+        tok = client.json("/v1/auth/cert/login", data={"name": "overlap-worker"})["auth"]["client_token"]
+        data = client.json("/v1/kv/data/overlap-worker", token=tok)["data"]["data"]
+        assert data["value"] == "overlap-secret", f"overlap failed for {label}"
+    check(True, "CA rotation trust overlap accepts fresh mTLS handshakes from both old and new issuers")
+
+    # Retire old CA: switch server leaf and OpenBao transport trust to ca_new only, restart and unseal.
+    new_root = ca_new.with_suffix(".crt")
+    leaf(server_src / "server", "vault", ca_new, "serverAuth", "IP:127.0.0.1")
+    shutil.copyfile(new_root, server_src / "ca.crt")
+    (server_src / "ca.crt").chmod(0o600)
+    pki.activate(server_src, vault, "server", "127.0.0.1")
+    shutil.copyfile(new_root, vault / "transport-ca.crt")
+    (vault / "transport-ca.crt").chmod(0o600)
+    stack.stop(name)
+    podman("start", name)
+    op_new = http_client(url, new_root, operator)
+    wait(lambda: op_new.json("/v1/sys/health", 503))
+    op_new.json("/v1/sys/unseal", data={"key": unseal_key})
+    wait(lambda: op_new.json("/v1/sys/health"))
+
+    new_client = http_client(url, new_root, worker_new)
+    new_tok = new_client.json("/v1/auth/cert/login", data={"name": "overlap-worker"})["auth"]["client_token"]
+    assert new_client.json("/v1/kv/data/overlap-worker", token=new_tok)["data"]["data"]["value"] == "overlap-secret"
+    rejected(lambda: http_client(url, new_root, worker_old).json("/v1/auth/cert/login", data={"name": "overlap-worker"}))
+    check(True, "Retiring old CA after overlap rejects old-CA certificates while new-CA certificates continue working")
+
+
 
 def generated_units(directory, active, ca_state, passwords, ca_image, keycloak_image):
     auth = private(directory, "quadlet-auth")
@@ -201,7 +270,28 @@ def generated_units(directory, active, ca_state, passwords, ca_image, keycloak_i
             command("env", f"QUADLET_UNIT_DIRS={output}", "systemd-analyze", "--user",
                     "--generators=true", "verify", *services)
             assert (output / "security-step-ca.container").exists() == (mode == "standalone")
-    check(True, "Quadlet generator validates all modes and omits CA from both external modes")
+        # Verify no silent fallback between providers and custom instance naming works.
+        bad_fallback = private(directory, "quadlet-bad-fallback")
+        rejected(lambda: command(
+            sys.executable, "-B", str(script), "--output", str(bad_fallback), "--vault-runtime", str(active),
+            "--auth-runtime", str(auth), "--db-runtime", str(db), "--keycloak-image", keycloak_image,
+            "--pki-mode", "external-file", "--ca-state", str(ca_state),
+        ))
+        bad_spiffe = private(directory, "quadlet-bad-spiffe")
+        rejected(lambda: command(
+            sys.executable, "-B", str(script), "--output", str(bad_spiffe), "--vault-runtime", str(active),
+            "--auth-runtime", str(auth), "--db-runtime", str(db), "--keycloak-image", keycloak_image,
+            "--pki-mode", "external-spiffe",
+        ))
+        custom_out = private(directory, "quadlet-custom-instance")
+        command(sys.executable, "-B", str(script), "--output", str(custom_out), "--instance", "security-custom",
+                "--vault-port", "18210", "--keycloak-port", "18453", "--ca-port", "19010",
+                "--vault-runtime", str(active), "--auth-runtime", str(auth), "--db-runtime", str(db),
+                "--keycloak-image", keycloak_image, "--pki-mode", "external-file")
+        command("env", f"QUADLET_UNIT_DIRS={custom_out}", "systemd-analyze", "--user", "--generators=true",
+                "verify", "security-custom-db.service", "security-custom-keycloak.service",
+                "security-custom-openbao.service")
+    check(True, "Quadlet generator validates all modes, custom instances, and prevents silent provider fallback")
 
 
 
@@ -304,6 +394,7 @@ def exercise(directory, ca_image, keycloak_image):
         rejected(lambda: pki.activate(external, active, "server", "127.0.0.1"))
         check(pki.current_generation(active) == previous, "External file rejects missing, wrong SAN and mismatched keys")
         external_reload(stack, external, active, ext)
+        ca_rotation_overlap(stack)
         command("openssl", "x509", "-req", "-in", str(external / "server.csr"),
                 "-CA", str(ext.with_suffix(".crt")), "-CAkey", str(ext.with_suffix(".key")),
                 "-set_serial", "808070", "-not_before", "20200101000000Z", "-not_after", "20200102000000Z", "-extfile", str(external / "server.ext"),

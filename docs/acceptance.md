@@ -1,55 +1,71 @@
 # Acceptance evidence
 
-The local qualification used Rootless Podman 6.2.1, Netavark, cgroup v2 and
-seccomp on Linux/amd64. SELinux and AppArmor were inactive on this host.
-The Security base was `81fabd03042ca7649680020114aa7b388c1c975f`.
-The existing Core preview was left running on localhost:8080. Tests used unique
-fixture names, internal bridges, generated TLS material and tmpfs data.
+Local qualification ran on Linux/amd64 with Rootless Podman 5.8.11, Netavark,
+cgroup v2, seccomp, and **enforcing SELinux**.
+The Security baseline was `64ff9ba134c5bdd7514b5785537bc87bd554a824` on `dev`.
+The Core reference checkout was clean at `f73a7716c9021d024eee17ece14d021d39dcf2ab`
+(unmodified). Tests used unique fixture names, isolated internal bridges,
+dynamic loopback ports, generated TLS material, and tmpfs runtime storage.
 
-| Image | Digest / local image ID |
+## Pinned images and built artifacts
+
+| Image | Immutable digest / local image ID |
 | --- | --- |
-| Keycloak 26.8.4 base | `sha256:7cc5baee489034dfc342026693464fb19fb184b40322e312fd4f63673452a276` |
-| Optimized Keycloak image | `sha256:ea39ed39b9e7dffb8299d6920b3f81735ccfde0dd8fef43f699185e8746fa889` |
-| OpenBao 2.7.4 | `sha256:e4041d79e8d97bb94101afcaf3aee114717f4173ca2c68576ef6c815aaa5475f` |
-| PostgreSQL 17.12 | `sha256:c971265bf9c7e0a53d124a8d1d08ec8ced4d51476eba8ae119301a925f8b83f5` |
-| Core disposable image | `sha256:57d7772125313b3284e32279ac843c3cf2606a8b05914e5aba552e5f00129494` |
+| Keycloak 26.8.4 base | `quay.io/keycloak/keycloak@sha256:7cc5baee489034dfc342026693464fb19fb184b40322e312fd4f63673452a276` |
+| Eclipse Temurin JDK 21 (SPI build stage only) | `docker.io/library/eclipse-temurin@sha256:2537ea1d5dea808ac260397dccf99d1c98b386677bb316a7c8554c504d232645` |
+| Optimized Keycloak image (with SPI + `--https-client-auth=request`) | `localhost/booeluo/security-keycloak:local` (`624b85a2c0b6ca00b59228306ebc57b5e2aab372d185fed0106356b253ee445f`) |
+| OpenBao 2.7.4 | `docker.io/openbao/openbao@sha256:e4041d79e8d97bb94101afcaf3aee114717f4173ca2c68576ef6c815aaa5475f` |
+| PostgreSQL 17.12 | `docker.io/library/postgres@sha256:c971265bf9c7e0a53d124a8d1d08ec8ced4d51476eba8ae119301a925f8b83f5` |
+| step-ca 0.31.0 base | `docker.io/smallstep/step-ca@sha256:40a24695771024b747e556e82527c5a3e1a8064d5b0f88814a2b008d5f4b5d7b` |
+| Unprivileged step-ca image | `localhost/booeluo/security-step-ca:local` (`36795b9adce1463a06625b209740811c138aa85431997858fc59fbeb00c0d2f2`) |
+| SPIFFE Helper | `ghcr.io/spiffe/spiffe-helper@sha256:3102c3c6c6800be9efe104c1a928323245f04ee4ebbdb2c96cee633bae821ee9` |
+| Disposable Core (`f73a7716`) | `96e64b4d756585132aac65278dc522ae26d900b978ce4908430908f54f20c127` |
 
-## Rootless Security suite
+## Unified acceptance run
 
-Run the [README quickstart](../README.md#run-the-disposable-acceptance-tests).
-The combined executable run produced **33 passing checks**. It uses real
-upstream services, browser-flow HTTP requests, and local OpenSSL verification.
-It does not run a graphical browser or a hardware authenticator.
+Command executed:
 
-| Gate | Status | Evidence and limits |
-| --- | --- | --- |
-| Identity | Partial | HTTPS discovery/JWKS, real public-client login and S256, wrong redirect/missing or wrong verifier rejected, code one-time exchange, ID token signature/issuer/audience/nonce/lifetime, refresh rotation/reuse denial, logout. ID token wrong nonce and issuer were also exercised in the fixture verifier. WebAuthn, recovery, step-up, expired/unknown-key/tampered-token tests and JWKS rotation are open. |
-| Secrets | Partial | Production-mode OpenBao initialized and resealed on restart. Verified versioned KV, pinned cert roles, denied cross-resource read/write/list, token renewal/revocation, root revocation, secret-free process arguments/environment/logs and HMAC audit output. Encrypted backup/restore remains unqualified. |
-| Lifecycle | Partial | The real bootstrap and CLI unseal ran against disposable OpenBao with GnuPG 2.4.9. Verified serialized concurrent initialization, repeated startup, 0600 encrypted shares, durable cluster ID, restart/unseal, status failure exit, no reinitialization over missing storage, and fail-closed missing/tampered/unsafe/interrupted state. Make target dispatch and Quadlet generation were checked; the fixtures did not install or start units in the host user manager. |
-| Application PKI | Partial | CSR-only issue, short-lived signed client certificate, denied wrong name/role and untrusted peer, expiry and fresh mTLS handshake, revoke and CRL-verified rejection. CA rotation overlap, renewed fresh handshake with two issuers, and deployment-side CRL/OCSP enforcement remain open. |
-| Runtime | Partial | Rootless build/start, checked non-root UID, zero effective caps, NNP, seccomp, read-only roots, memory/PID/CPU limits, loopback-only bindings, no socket binds, private DB network without IPv4 default route. Stopping either service left the other process running. Cross-user networking, target-host LSM, failure recovery beyond the fixture cases and production sizing remain open. |
-| Release | Partial | Generated units passed `systemd-analyze --user --generators=true verify` using only temporary artifacts. Syft 1.57.2 generated SPDX inventories from Podman OCI archives (OpenBao 322 packages, optimized Keycloak 562, PostgreSQL 160). Full vulnerability scans, signed release provenance, backup/restore and rollback gates remain open. |
+```sh
+make build
+SECURITY_TMPDIR=/tmp \
+  SECURITY_CORE_SOURCE=/tmp/booeluo-core-f73a7716 \
+  SECURITY_CORE_IMAGE="$(cat /tmp/booeluo-core-f73a7716.iid)" \
+  make test
+```
 
-A single `podman stats --no-stream` sample after test requests showed memory
-usage of 59.2 MB (OpenBao), 106 MB (PostgreSQL), and 568.2 MB (Keycloak),
-with 7, 9 and 41 PIDs respectively. This is a synthetic smoke-test sample.
+Result: **PASS (exit 0, 3m06s)** — **7 pure-Java SPI unit test groups** (run
+during `make build`) plus **85 live executable checks** across three suites:
+
+- **Security suite (`tests/acceptance.py`):** 50 passing checks.
+- **PKI suite (`tests/pki_acceptance.py`):** 16 passing checks.
+- **Core interoperability suite (`tests/core_acceptance.py`):** 19 passing checks.
+
+### Gate matrix
+
+| Gate | Status | Verified evidence | Remaining limits / gates |
+| --- | --- | --- | --- |
+| API tokens (RFC 9068) | Verified | Real Keycloak `core-api-client` issues RS256 `at+jwt` tokens with explicit `client_id`, exact single `aud=core-api`, `jti`, `sub`, `<= 300s` TTL, and scoped authorization (`core.registry.read`, `core.registry.use`, `core.execution.delegate`). Accepted by real Core `f73a7716`; browser tokens (`typ=JWT`, no `client_id`) and wrong-scope/wrong-aud/tampered/expired/unknown-key tokens rejected (`401`). | Core offline JWT validation still uses a bounded 60s JWKS cache; immediate distributed revocation requires Core wiring back-channel logout or online introspection. |
+| Execution delegation | Verified (with test workload) | Narrowly scoped Keycloak SPI (`ExecutionDelegationGrantType`) compiled with `-Xlint:all -Werror` and unit-tested (`ExecutionDelegationValidatorTest`, 7 groups). Verified live with an mTLS (`client-x509` + exact SPIFFE URI SAN) test Backend workload: issues `<= 60s` RS256 `at+jwt` grant binding `aud=core-execution`, `client_id=core-backend-execution`, `scope=core.registry.execute`, unique `jti`, `core_resource_id`, `core_revision_id`, `core_job_id`, `act.sub`. Redeemed live by Core `f73a7716` (`200`), replay rejected (`409`), 6-way concurrent redemption yields `1x200` / `5x409`, unauthorized user and non-active revision denied (`404`), missing/wrong mTLS cert, unauthorized clients, wrong subject tokens, claim injection, grant chaining, disabled signing keys, and logged-out user sessions all rejected. | Real Backend service is not yet implemented; interoperability used a narrowly scoped test workload. Real Backend retry/reconciliation testing remains deferred until Backend exists. |
+| Identity security | Partial | Verified live: RFC 9207 `iss`, S256 PKCE, ID token verification, refresh token rotation and reuse denial, WebAuthn/passkey user-verification and recovery required-action realm policies, denial of `acr_values=aal2` before MFA enrollment, real TOTP enrollment (`CONFIGURE_TOTP`), non-reusable TOTP replay rejection, `aal1 -> aal2` step-up upgrade, authenticated RFC 7662 introspection with audience isolation (`core-api`), Admin session termination flipping introspection `active=false`, real RS256-signed RFC 8962 back-channel `logout_token` delivery over verified TLS, RFC 7009 token revocation, and live RS256 signing-key rotation with Core JWKS refresh. | No graphical browser or physical WebAuthn/FIDO2 hardware authenticator test; interactive passkey and recovery-code UX remain manual verification gates. Core does not yet expose a back-channel logout consumer. |
+| OpenBao & workload auth | Partial | Verified live: production-mode TLS-only mTLS OpenBao with Shamir 2-of-3 encrypted shares, exact URI SAN + CA cert-role binding, least-privilege KV v2, version-pinned retrieval, credential rotation and soft-deleted version failure handling, denial of cross-workload access, explicit denial of AI provider secrets to Core and Frontend roles, token renewal/expiry/revocation, bootstrap root retirement, secret-free logs/args/env, HMAC audit log, and restart/unseal Raft persistence. | Encrypted Raft backup/restore, multi-node HA, and KMS/HSM auto-unseal remain unqualified. |
+| PKI & transport security | Partial | Verified live: standalone `step-ca` idempotent init without mounting offline root key, hardened non-root CA, client/server issuance and rekey after CA restart, CA outage keeping prior generation, server leaf rotation + OpenBao `SIGHUP` fresh TLS handshake, external-file validation and expiry/mismatch/SAN rejection, **CA rotation trust overlap** (fresh mTLS handshakes accepted from both old and new issuers, then old-CA rejection after retirement), OpenBao PKI CRL revocation, and Quadlet validation across all three modes with silent-fallback rejection. | **Blocked:** Live SPIRE Agent/Server attestation and SVID renewal (no qualified rootless SPIRE Agent environment; pinned SPIFFE Helper image reports `0.11.0-dev-unk`). Deployment-side OCSP/CRL enforcement across external consumers remains open. |
+| Lifecycle & unseal | Partial | Verified live: `make build`, `make test`, `securityctl.py install-quadlets`/`uninstall-quadlets`, `up`, repeated `up`, `status`, `logs`, `down`, `restart`, and `unseal` against an isolated `systemd --user` instance with enforcing SELinux. Verified persistent Raft cluster ID across `down`/`up`/`restart`, per-component vs aggregate readiness reporting, independent component outage/recovery (stopping OpenBao leaves Keycloak running; stopping Keycloak leaves OpenBao running and unsealed; `SuccessExitStatus=143`), fail-closed corrupted/missing/unsafe/interrupted unseal state, and cold-restart GPG checks (unattended tmpfs key works after `gpg-agent` kill; missing tmpfs `SECURITY_GPG_HOME` and passphrase-locked keys both fail closed with explicit diagnostics). | Cold host reboots clear `tmpfs` (`SECURITY_GPG_HOME`); unattended cold-boot startup is **not** claimed and requires an approved external host key-provider or KMS/HSM auto-unseal. |
+| Runtime security | Partial | Verified live under enforcing SELinux: Rootless Podman only, non-root UIDs, zero effective capabilities, `no-new-privileges`, seccomp, read-only container roots, bounded CPU/memory/PID limits, loopback-only host bindings, no socket mounts, private DB bridge with no IPv4 default route. | Cross-user OS isolation, vulnerability scanning / signed release provenance, and production capacity sizing remain open. |
+
+A `podman stats --no-stream` sample during the unified run recorded:
+- OpenBao: `52.36 MB`, 7 PIDs
+- PostgreSQL: `104.2 MB`, 9 PIDs
+- Keycloak (with SPI): `569.6 MB`, 45 PIDs
 
 ## Core
 
-The live browser integration suite produced **4 passing checks**: wrong
-callback issuer/state and same-name auto-link denial; successful real SSO to
-explicitly linked native user ID 1701; Core rejection of both browser token
-kinds with execution disabled; Core business suspension revoking the existing
-session and denying new login. It used an independent Core database and local
-mTLS connections. Core was not modified.
-
-To rerun, use a clean disposable Core checkout pinned to
-`30ebf1a08dd28f022c548fcaef11040a777341b7`. The Core checkout must be separate
-from any preview. Pull the Ruby and Node digests declared in that revision's
-workflow, then use its Containerfile to build the exact revision:
+To rerun the Core interoperability checks independently, prepare a clean
+disposable checkout of `booeluo-core` at `f73a7716c9021d024eee17ece14d021d39dcf2ab`
+(separate from any preview deployment), build its image with the reviewed Ruby
+and Node digests from its workflow, and invoke:
 
 ```sh
-CORE_SHA=30ebf1a08dd28f022c548fcaef11040a777341b7
+CORE_SHA=f73a7716c9021d024eee17ece14d021d39dcf2ab
 RUBY_IMAGE=docker.io/library/ruby@sha256:f27392919e908fcde59839b4d2f126e520a27a27318266d58c332d4e6c59bdef
 NODE_IMAGE=docker.io/library/node@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
 podman pull "$RUBY_IMAGE"
@@ -57,40 +73,7 @@ podman pull "$NODE_IMAGE"
 podman build --pull=never --security-opt=no-new-privileges \
   --build-arg "RUBY_IMAGE=$RUBY_IMAGE" --build-arg "NODE_IMAGE=$NODE_IMAGE" \
   --label "org.opencontainers.image.revision=$CORE_SHA" \
-  --iidfile /tmp/opencode/security-core.iid -f "$CORE_SOURCE/Containerfile" "$CORE_SOURCE"
-python3 -B tests/core_acceptance.py --tmpdir /tmp/opencode --core-source "$CORE_SOURCE" \
-  --core-image "$(cat /tmp/opencode/security-core.iid)" \
-  --keycloak-image "$(cat /tmp/opencode/security-keycloak.iid)"
+  --iidfile /tmp/security-core.iid -f "$CORE_SOURCE/Containerfile" "$CORE_SOURCE"
+SECURITY_TMPDIR=/tmp SECURITY_CORE_SOURCE="$CORE_SOURCE" \
+  SECURITY_CORE_IMAGE="$(cat /tmp/security-core.iid)" make test
 ```
-
-**Blocked:** Core API issuance and execution grant redemption. The tested
-Keycloak browser access token has `typ=JWT` and lacks `client_id`; Core expects
-the RFC 9068 profile. No approved workload exchange binds a verified actor to
-the exact job and revision claims. Consequently real grant expiry/replay,
-resource-denial and concurrent redemption remain unverified across services.
-See [contracts](contracts.md#api-and-execution-delegation) for the required
-contract and reconciliation behavior.
-
-## Certificate providers
-
-Run with Rootless Podman, an existing writable tmpfs and the image IDs built
-by the [PKI instructions](pki.md):
-
-```sh
-python3 -B tests/pki_acceptance.py --tmpdir /tmp/opencode \
-  --ca-image "$(cat "$CA_IID_FILE")" --keycloak-image "$(cat "$KEYCLOAK_IID_FILE")"
-```
-
-| Result | Gate |
-| --- | --- |
-| PASS (14 checks) | Idempotent CA initialization; hardened non-root CA without the offline root key; short-lived client and server issue; no enrollment with the wrong credential; failed renewal keeps the prior generation; restart preserves root and allows client rekey; server private key rotation; live OpenBao rejects missing certs, wrong issuer, wrong EKU, cross-role and cross-secret access; new leaf login, short token expiry, renewal and revocation; external-file missing/expired/mismatched/wrong SAN rejection; external-only OpenBao fresh TLS handshake after SIGHUP; generated units validate in all three modes, including CA-only bootstrap. |
-| PASS (33 + 4 checks) | Existing Security and real pinned Core acceptance rerun successfully on the same host. |
-| PASS (smoke) | The image published under the SPIFFE Helper 0.12.4 tag ran as the mapped non-root UID with network disabled and no capabilities; external-spiffe Quadlet mounts the Agent socket directory and private output. The pinned image reports `0.11.0-dev-unk`; the release/build metadata mismatch remains unqualified. |
-| BLOCKED | Live SPIRE Agent/Server attestation and SVID renewal: no qualified external Agent or attestation configuration for the rootless deployment. Synthetic URI SANs passed OpenBao checks; they are not evidence of SPIRE interoperability. |
-| NOT TESTED | Enforcing SELinux, cross-user Agent namespaces, persisted CA recovery on a different host, CA trust replacement across live workloads, and full controller integration. |
-
-The Smallstep base digest is in [step-ca.image](../deploy/pki/step-ca.image).
-The hardened local image was
-`sha256:60b7595d83eb1a4b0de0411872834351768ea76e0f7b901be36a24cfbebd9001`.
-The SPIFFE Helper pin is in [spiffe-helper.image](../deploy/pki/spiffe-helper.image).
-The fixtures were removed; the Core preview was left untouched.

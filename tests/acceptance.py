@@ -4,6 +4,7 @@ import argparse
 import base64
 import configparser
 import hashlib
+import hmac
 import http.client
 import http.cookiejar
 import json
@@ -15,6 +16,7 @@ import secrets
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -230,7 +232,7 @@ class Stack:
         vault_ca = create_ca(self.directory, "vault-transport")
         leaf(runtime / "server", "vault", vault_ca, "serverAuth", "IP:127.0.0.1")
         shutil.copyfile(vault_ca.with_suffix(".crt"), runtime / "transport-ca.crt")
-        for name in ("operator", "worker", "other"):
+        for name in ("operator", "worker", "other", "frontend", "core"):
             leaf(directory / name, name, vault_ca, "clientAuth")
         host_port = port()
         url = f"https://127.0.0.1:{host_port}"
@@ -242,10 +244,10 @@ class Stack:
                           "--volume", f"{runtime}:/run/security:ro,Z",
                           "--volume", f"{state}:/bao/state:rw,Z", publish=f"{host_port}:8200", instance=instance)
         clients = {who: HTTP(url, tls_context(vault_ca.with_suffix(".crt"), directory / who))
-                   for who in ("operator", "worker", "other")}
+                   for who in ("operator", "worker", "other", "frontend", "core")}
         return name, clients, url, vault_ca.with_suffix(".crt")
 
-    def identity(self, callback=None, bridge=None):
+    def identity(self, callback=None, bridge=None, *, enable_admin=False, api_callback=None, bcl_url=None):
         auth = self.directory / "auth"
         db = self.directory / "db"
         auth.mkdir(mode=0o700)
@@ -262,36 +264,72 @@ class Stack:
                 "-outform", "DER", "-out", str(auth / "db-client.der"))
         shutil.copyfile(dbca.with_suffix(".crt"), auth / "db-ca.crt")
         shutil.copyfile(dbca.with_suffix(".crt"), db / "client-ca.crt")
+        shutil.copyfile(authca.with_suffix(".crt"), auth / "bcl-ca.crt")
         shutil.copyfile(ROOT / "deploy/postgres/pg_hba.conf", db / "pg_hba.conf")
         write(db / "bootstrap-password", secrets.token_urlsafe(32))
         host_port = port()
         origin = f"https://localhost:{host_port}"
         if callback is None:
             callback = f"https://localhost:{port()}/core/auth/callback"
+        if api_callback is None:
+            api_callback = f"https://localhost:{port()}/api/auth/callback"
         password = secrets.token_urlsafe(32)
+        mfa_password = secrets.token_urlsafe(32)
+        admin_password = secrets.token_urlsafe(32)
+        api_secret = secrets.token_urlsafe(32)
+        rs_secret = secrets.token_urlsafe(32)
         realm = json.loads((ROOT / "deploy/keycloak/realm.json").read_text())
-        realm["clients"][0]["redirectUris"] = [callback]
-        realm["clients"][0]["attributes"]["post.logout.redirect.uris"] = callback
-        realm["users"] = [{"id": "dbed48ce-ec4d-4ddb-8b22-51f46c638c6d",
-                           "username": "fixture-user", "enabled": True,
-                           "firstName": "Fixture", "lastName": "User", "email": "fixture@example.invalid",
-                           "emailVerified": True, "credentials": [{"type": "password", "value": password}]}]
+        for client in realm["clients"]:
+            if client["clientId"] == "core-browser":
+                client["redirectUris"] = [callback]
+                client["attributes"]["post.logout.redirect.uris"] = callback
+            elif client["clientId"] == "core-api-client":
+                client["secret"] = api_secret
+                client["redirectUris"] = [api_callback]
+                client["attributes"]["post.logout.redirect.uris"] = api_callback
+                if bcl_url:
+                    client["attributes"]["backchannel.logout.url"] = bcl_url
+            elif client["clientId"] == "core-api":
+                client["secret"] = rs_secret
+        realm["users"] = [
+            {"id": "dbed48ce-ec4d-4ddb-8b22-51f46c638c6d",
+             "username": "fixture-user", "enabled": True,
+             "firstName": "Fixture", "lastName": "User", "email": "fixture@example.invalid",
+             "emailVerified": True, "credentials": [{"type": "password", "value": password}]},
+            {"id": "f4c1a8b2-9e73-4c11-a05b-2c9d8e4f1a22",
+             "username": "mfa-user", "enabled": True,
+             "firstName": "MFA", "lastName": "User", "email": "mfa@example.invalid",
+             "emailVerified": True, "requiredActions": ["CONFIGURE_TOTP"],
+             "credentials": [{"type": "password", "value": mfa_password}]},
+        ]
         jsonfile(auth / "import/booeluo-realm.json", realm)
         config = (ROOT / "deploy/keycloak/keycloak.conf.example").read_text()
-        write(auth / "keycloak.conf", config.replace("https://localhost:18443", origin))
+        config = config.replace("https://localhost:18443", origin)
+        config += "\ntruststore-paths=/run/security/bcl-ca.crt\n"
+        if enable_admin:
+            config += f"bootstrap-admin-username=fixture-admin\nbootstrap-admin-password={admin_password}\n"
+        write(auth / "keycloak.conf", config)
         self.entry_args = {
             "db": self.unit("db")["Exec"].split(),
             "keycloak": self.unit("keycloak")["Exec"].split(),
         }
+        init_sql = self.directory / "init-keycloak.sql"
+        shutil.copyfile(ROOT / "deploy/postgres/init-keycloak.sql", init_sql)
+        init_sql.chmod(0o600)
         network = self.network("identity")
-        init = ROOT / "deploy/postgres/init-keycloak.sql"
+        self.identity_network = network
+        self.auth_ca = authca
+        self.identity_meta = {
+            "api_callback": api_callback, "api_secret": api_secret, "rs_secret": rs_secret,
+            "mfa_password": mfa_password, "admin_password": admin_password,
+        }
         dbname = self.start("db", network, "--network-alias", "security-db",
                             "--env", "POSTGRES_PASSWORD_FILE=/run/security/bootstrap-password",
                             "--env", "POSTGRES_INITDB_ARGS=--auth-local=peer --auth-host=scram-sha-256",
                             "--tmpfs", "/var/run/postgresql:rw,nosuid,nodev,noexec,mode=1777,size=16m",
                             "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,mode=1777,size=16m",
                             "--volume", f"{db}:/run/security:ro,Z", "--volume", f"{dbdata}:/var/lib/postgresql/data:rw,Z",
-                            "--volume", f"{init}:/docker-entrypoint-initdb.d/10-keycloak.sql:ro")
+                            "--volume", f"{init_sql}:/docker-entrypoint-initdb.d/10-keycloak.sql:ro,Z")
         wait(lambda: podman("exec", dbname, "pg_isready", "-U", "postgres"))
         # Wait for the final TCP server, not the temporary initialization socket.
         wait(lambda: podman("exec", dbname, "pg_isready", "-h", "127.0.0.1"))
@@ -329,7 +367,9 @@ def peer_handshake(stack, client_keypair, app_ca, server_name="127.0.0.1"):
 
 def vault_acceptance(stack):
     name, clients, url, ca = stack.vault()
-    operator, worker, other = (clients[key] for key in ("operator", "worker", "other"))
+    operator, worker, other, frontend, core_role = (
+        clients[key] for key in ("operator", "worker", "other", "frontend", "core")
+    )
     health = "/v1/sys/health"
     wait(lambda: operator.json(health, 501))
     check(operator.json(health, 501)["initialized"] is False, "OpenBao starts uninitialized over mTLS")
@@ -353,16 +393,22 @@ def vault_acceptance(stack):
     setup("sys/policies/acl/backend-example", {"policy":
           (ROOT / "deploy/openbao/policies/backend-example.hcl").read_text()})
     setup("sys/policies/acl/other", {"policy": 'path "kv/data/other" { capabilities = ["read"] }'})
-    for cert, policy in (("worker", "backend-example"), ("other", "other")):
+    setup("sys/policies/acl/frontend", {"policy": 'path "kv/data/frontend" { capabilities = ["read"] }'})
+    setup("sys/policies/acl/core", {"policy": 'path "kv/data/core" { capabilities = ["read"] }'})
+    for cert, policy in (("worker", "backend-example"), ("other", "other"),
+                         ("frontend", "frontend"), ("core", "core")):
         setup("auth/cert/certs/" + cert, {
             "certificate": (stack.directory / f"{cert}.crt").read_text(),
             "token_policies": [policy], "token_ttl": "1m", "token_max_ttl": "3m",
             "token_no_default_policy": True,
         })
     sentinel = secrets.token_urlsafe(24)
-    for version in (sentinel, secrets.token_urlsafe(24)):
+    sentinel_v2 = secrets.token_urlsafe(24)
+    for version in (sentinel, sentinel_v2):
         setup("kv/data/provider-example", {"data": {"credential": version}})
     setup("kv/data/other", {"data": {"credential": secrets.token_urlsafe(24)}})
+    setup("kv/data/frontend", {"data": {"session_salt": "non-provider"}})
+    setup("kv/data/core", {"data": {"internal_flag": "non-provider"}})
     ca_pem = setup("pki/root/generate/internal",
                    {"common_name": "disposable application CA", "ttl": "12h"})["data"]["certificate"]
     setup("pki/roles/backend-example", {"allowed_domains": ["backend.example.internal"],
@@ -374,16 +420,31 @@ def vault_acceptance(stack):
 
     worker_token = login(worker, "worker")
     other_token = login(other, "other")
+    frontend_token = login(frontend, "frontend")
+    core_token = login(core_role, "core")
     worker.json("/v1/auth/cert/login", (400, 403), data={"name": "other"})
     worker.json("/v1/kv/data/other", 403, token=worker_token)
     other.json("/v1/kv/data/provider-example", 403, token=other_token)
+    frontend.json("/v1/kv/data/provider-example", 403, token=frontend_token)
+    core_role.json("/v1/kv/data/provider-example", 403, token=core_token)
+    frontend.json("/v1/auth/cert/login", (400, 403), data={"name": "worker"})
+    core_role.json("/v1/auth/cert/login", (400, 403), data={"name": "worker"})
     worker.json("/v1/kv/metadata", 403, method="LIST", token=worker_token)
     worker.json("/v1/kv/data/provider-example", 403, data={"data": {"credential": "denied"}}, token=worker_token)
-    check(True, "OpenBao certificate role, cross-resource read, list and write denials")
+    check(True, "OpenBao certificate role, cross-resource read/list/write, and Core/Frontend AI secret denials")
     previous = worker.json("/v1/kv/data/provider-example?version=1", token=worker_token)["data"]
     current = worker.json("/v1/kv/data/provider-example", token=worker_token)["data"]
     check(previous["data"]["credential"] == sentinel and current["metadata"]["version"] == 2,
           "OpenBao KV version binding")
+    # Credential rotation and soft-deleted version failure handling
+    sentinel_v3 = secrets.token_urlsafe(24)
+    setup("kv/data/provider-example", {"data": {"credential": sentinel_v3}})
+    setup("kv/delete/provider-example", {"versions": [2]})
+    deleted_v2 = worker.json("/v1/kv/data/provider-example?version=2", 404, token=worker_token)
+    v3_data = worker.json("/v1/kv/data/provider-example?version=3", token=worker_token)["data"]
+    check(deleted_v2["data"]["data"] is None and v3_data["data"]["credential"] == sentinel_v3
+          and worker.json("/v1/kv/data/provider-example?version=1", token=worker_token)["data"]["data"]["credential"] == sentinel,
+          "OpenBao credential rotation preserves pinned active versions and fails cleanly on deleted versions")
 
     cert = stack.directory / "application"
     pem = csr(cert, "backend.example.internal")
@@ -462,7 +523,16 @@ def decode_b64(value):
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
 
-def verify_id_token(token, jwks, issuer, nonce, folder):
+def totp_code(raw_secret, now=None):
+    key = raw_secret.encode("ascii")
+    counter = int((time.time() if now is None else now) // 30)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = (struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % 1_000_000
+    return f"{code:06d}"
+
+
+def verify_jwt_signature(token, jwks, folder):
     header_segment, claims_segment, signature = token.split(".")
     header, claims = (json.loads(decode_b64(part)) for part in (header_segment, claims_segment))
     assert header["alg"] == "RS256"
@@ -476,6 +546,11 @@ def verify_id_token(token, jwks, issuer, nonce, folder):
     sig.write_bytes(decode_b64(signature))
     write(message, f"{header_segment}.{claims_segment}")
     command("openssl", "dgst", "-sha256", "-verify", str(pub), "-signature", str(sig), str(message))
+    return header, claims
+
+
+def verify_id_token(token, jwks, issuer, nonce, folder):
+    _, claims = verify_jwt_signature(token, jwks, folder)
     return (claims["iss"] == issuer and claims["aud"] == "core-browser" and claims["nonce"] == nonce
             and claims["iat"] <= int(time.time()) < claims["exp"] and 0 < claims["exp"] - claims["iat"] <= 600)
 
@@ -483,20 +558,65 @@ def verify_id_token(token, jwks, issuer, nonce, folder):
 def identity_acceptance(stack):
     from html.parser import HTMLParser
 
-    class LoginForm(HTMLParser):
-        action = None
+    class FormParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.forms = {}
+            self.current = None
 
         def handle_starttag(self, tag, attrs):
             attrs = dict(attrs)
-            if tag == "form" and attrs.get("id") == "kc-form-login":
-                self.action = attrs["action"]
+            if tag == "form":
+                fid = attrs.get("id") or "default"
+                self.current = {"action": attrs.get("action"), "inputs": {}}
+                self.forms[fid] = self.current
+            elif tag == "input" and self.current is not None and attrs.get("name"):
+                self.current["inputs"][attrs["name"]] = attrs.get("value", "")
 
-    idp, db, origin, callback, password, browser = stack.identity()
+        def handle_endtag(self, tag):
+            if tag == "form":
+                self.current = None
+
+    bcl_url = "https://bcl-sink:8444/logout"
+    idp, db, origin, callback, password, browser = stack.identity(enable_admin=True, bcl_url=bcl_url)
     issuer = origin + "/realms/booeluo"
     discovery = wait(lambda: browser.json(issuer + "/.well-known/openid-configuration"))
     check(discovery["issuer"] == issuer and discovery["authorization_response_iss_parameter_supported"]
-          and "S256" in discovery["code_challenge_methods_supported"],
-          "Keycloak discovery pins issuer and advertises RFC 9207 and S256")
+          and "S256" in discovery["code_challenge_methods_supported"]
+          and {"aal1", "aal2"} <= set(discovery.get("acr_values_supported", [])),
+          "Keycloak discovery pins issuer and advertises RFC 9207, S256, and LoA ACR values")
+
+    # Start a hardened TLS-only back-channel logout capture sink on the internal identity network
+    sink_dir = stack.directory / "bcl-sink"
+    sink_dir.mkdir(mode=0o700)
+    leaf(sink_dir / "server", "bcl-sink", stack.auth_ca, "serverAuth", "DNS:bcl-sink")
+    sink_out = stack.directory / "bcl-capture"
+    sink_out.mkdir(mode=0o700)
+    sink_name = stack.prefix + "-bcl-sink"
+    sink_script = (
+        'exec perl -e \''
+        'use IPC::Open2; use IO::Handle; '
+        'open2(my $out, my $in, "stdbuf -o0 openssl s_server -accept 8444 '
+        '-cert /run/sink/server.crt -key /run/sink/server.key -quiet"); '
+        'open my $log, ">>", "/run/capture/requests.log" or die $!; '
+        '$log->autoflush(1); my $buf = ""; '
+        'while (sysread($out, my $c, 4096)) { '
+        'print $log $c; $buf .= $c; '
+        'if ($buf =~ /logout_token=[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+/) { '
+        'syswrite($in, "HTTP/1.1 200 OK\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n"); '
+        '$buf = ""; } }\''
+    )
+    podman("run", "-d", "--name", sink_name, "--label", f"booeluo.fixture={stack.prefix}",
+           "--pull=never", "--network", stack.identity_network, "--network-alias", "bcl-sink",
+           "--user", "999:999", "--userns", "keep-id:uid=999,gid=999",
+           "--read-only", "--read-only-tmpfs=false", "--cap-drop=ALL",
+           "--security-opt=no-new-privileges", "--pids-limit=32", "--memory=64m",
+           "--memory-swap=64m", "--cpus=0.5", "--ulimit=core=0:0",
+           "--volume", f"{sink_dir}:/run/sink:ro,Z",
+           "--volume", f"{sink_out}:/run/capture:rw,Z",
+           "--entrypoint", "/bin/sh", stack.unit("db")["Image"], "-c", sink_script)
+    stack.containers.append(sink_name)
+
     verifier = secrets.token_urlsafe(48)
     state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     pkce = {"client_id": "core-browser", "response_type": "code", "scope": "openid",
@@ -509,10 +629,11 @@ def identity_acceptance(stack):
     if "Location" in headers:
         assert parse.parse_qs(parse.urlsplit(headers["Location"]).query).get("error") == ["invalid_request"]
     _, html = browser.call(auth + "?" + parse.urlencode(pkce))
-    login = LoginForm()
-    login.feed(html.decode())
-    assert login.action
-    redirect, _ = browser.call(login.action, (302, 303), form={"username": "fixture-user", "password": password})
+    parsed = FormParser()
+    parsed.feed(html.decode())
+    assert parsed.forms["kc-form-login"]["action"]
+    redirect, _ = browser.call(parsed.forms["kc-form-login"]["action"], (302, 303),
+                               form={"username": "fixture-user", "password": password})
     target = parse.urlsplit(redirect["Location"])
     params = parse.parse_qs(target.query)
     check(target._replace(query="").geturl() == callback and params["state"] == [state]
@@ -543,6 +664,234 @@ def identity_acceptance(stack):
     check(response["Location"].split("?")[0] == callback, "Keycloak rejects refresh reuse and logs out")
     browser.json(token_url, 400, form=form)
     browser.json(token_url, 400, form=refresh | {"refresh_token": rotated["refresh_token"]})
+
+    # Verify hardened realm identity policies (WebAuthn, passkey, TOTP, recovery required actions)
+    plain = HTTP(origin, tls_context(stack.auth_ca.with_suffix(".crt")))
+    admin_tok = plain.json(
+        origin + "/realms/master/protocol/openid-connect/token",
+        form={"client_id": "admin-cli", "grant_type": "password",
+              "username": "fixture-admin", "password": stack.identity_meta["admin_password"]},
+    )["access_token"]
+    admin_headers = {"Authorization": f"Bearer {admin_tok}"}
+    realm_cfg = plain.json(origin + "/admin/realms/booeluo", headers=admin_headers)
+    req_actions = {item["alias"]: item["enabled"]
+                   for item in plain.json(origin + "/admin/realms/booeluo/authentication/required-actions",
+                                          headers=admin_headers)}
+    check(
+        realm_cfg["webAuthnPolicyUserVerificationRequirement"] == "required"
+        and realm_cfg["webAuthnPolicyPasswordlessUserVerificationRequirement"] == "required"
+        and realm_cfg["otpPolicyType"] == "totp" and not realm_cfg["otpPolicyCodeReusable"]
+        and req_actions.get("CONFIGURE_TOTP") and req_actions.get("webauthn-register")
+        and req_actions.get("webauthn-register-passwordless")
+        and req_actions.get("CONFIGURE_RECOVERY_AUTHN_CODES"),
+        "Realm enforces WebAuthn/passkey user verification, TOTP policy, and recovery required actions",
+    )
+
+    # Unenrolled user cannot bypass acr_values=aal2; then enroll real TOTP via CONFIGURE_TOTP required action
+    mfa_browser = HTTP(origin, tls_context(stack.auth_ca.with_suffix(".crt")), cookies=True)
+    mfa_verifier = secrets.token_urlsafe(48)
+    mfa_pkce = {
+        "client_id": "core-browser", "response_type": "code", "scope": "openid",
+        "redirect_uri": callback, "state": secrets.token_urlsafe(32), "nonce": secrets.token_urlsafe(32),
+        "acr_values": "aal2", "code_challenge_method": "S256",
+        "code_challenge": b64(hashlib.sha256(mfa_verifier.encode()).digest()),
+    }
+    _, html = mfa_browser.call(auth + "?" + parse.urlencode(mfa_pkce))
+    p_deny = FormParser()
+    p_deny.feed(html.decode())
+    mfa_browser.call(p_deny.forms["kc-form-login"]["action"], 400,
+                     form={"username": "mfa-user", "password": stack.identity_meta["mfa_password"]})
+    check(True, "Keycloak denies acr_values=aal2 before second-factor enrollment")
+
+    # Enroll TOTP via required action during initial login
+    mfa_browser = HTTP(origin, tls_context(stack.auth_ca.with_suffix(".crt")), cookies=True)
+    enroll_pkce = {k: v for k, v in mfa_pkce.items() if k != "acr_values"}
+    _, html = mfa_browser.call(auth + "?" + parse.urlencode(enroll_pkce))
+    p1 = FormParser()
+    p1.feed(html.decode())
+    hdrs, html = mfa_browser.call(p1.forms["kc-form-login"]["action"], (200, 302, 303),
+                                  form={"username": "mfa-user", "password": stack.identity_meta["mfa_password"]})
+    if "Location" in hdrs:
+        _, html = mfa_browser.call(hdrs["Location"], 200)
+    p2 = FormParser()
+    p2.feed(html.decode())
+    totp_form = p2.forms["kc-totp-settings-form"]
+    totp_secret = totp_form["inputs"]["totpSecret"]
+    totp_submit = {
+        "totp": totp_code(totp_secret),
+        "totpSecret": totp_secret,
+        "userLabel": "acceptance-totp",
+    }
+    if "mode" in totp_form["inputs"]:
+        totp_submit["mode"] = totp_form["inputs"]["mode"]
+    hdrs, _ = mfa_browser.call(totp_form["action"], (302, 303), form=totp_submit)
+    mfa_code = parse.parse_qs(parse.urlsplit(hdrs["Location"]).query)["code"][0]
+    mfa_tokens = mfa_browser.json(token_url, form={
+        "grant_type": "authorization_code", "client_id": "core-browser",
+        "redirect_uri": callback, "code": mfa_code, "code_verifier": mfa_verifier,
+    })
+    _, mfa_id_claims = verify_jwt_signature(mfa_tokens["id_token"], jwks, stack.directory)
+    check(mfa_id_claims.get("acr") == "aal1",
+          "Keycloak completes real TOTP enrollment required action during initial sign-in")
+
+    # Log out mfa-user, sign in at aal1, then step up to aal2 (wrong OTP rejected, valid OTP upgrades)
+    mfa_browser.call(discovery["end_session_endpoint"] + "?" + parse.urlencode({
+        "id_token_hint": mfa_tokens["id_token"], "post_logout_redirect_uri": callback,
+    }), (302, 303))
+    v1 = secrets.token_urlsafe(48)
+    _, html = mfa_browser.call(auth + "?" + parse.urlencode({
+        "client_id": "core-browser", "response_type": "code", "scope": "openid",
+        "redirect_uri": callback, "state": secrets.token_urlsafe(32), "nonce": secrets.token_urlsafe(32),
+        "code_challenge_method": "S256", "code_challenge": b64(hashlib.sha256(v1.encode()).digest()),
+    }))
+    p3 = FormParser()
+    p3.feed(html.decode())
+    hdrs, _ = mfa_browser.call(p3.forms["kc-form-login"]["action"], (302, 303),
+                               form={"username": "mfa-user", "password": stack.identity_meta["mfa_password"]})
+    aal1_code = parse.parse_qs(parse.urlsplit(hdrs["Location"]).query)["code"][0]
+    aal1_tokens = mfa_browser.json(token_url, form={
+        "grant_type": "authorization_code", "client_id": "core-browser",
+        "redirect_uri": callback, "code": aal1_code, "code_verifier": v1,
+    })
+    _, aal1_claims = verify_jwt_signature(aal1_tokens["id_token"], jwks, stack.directory)
+    assert aal1_claims.get("acr") == "aal1"
+
+    v2 = secrets.token_urlsafe(48)
+    _, html = mfa_browser.call(auth + "?" + parse.urlencode({
+        "client_id": "core-browser", "response_type": "code", "scope": "openid",
+        "redirect_uri": callback, "state": secrets.token_urlsafe(32), "nonce": secrets.token_urlsafe(32),
+        "acr_values": "aal2", "code_challenge_method": "S256",
+        "code_challenge": b64(hashlib.sha256(v2.encode()).digest()),
+    }))
+    p4 = FormParser()
+    p4.feed(html.decode())
+    otp_form = p4.forms["kc-otp-login-form"]
+    # Wrong OTP code and replayed enrollment TOTP code are both rejected (otpPolicyCodeReusable=false).
+    # Space attempts > 1s apart so Keycloak's brute-force quick-login guard does not lock the test user.
+    _, bad_html = mfa_browser.call(otp_form["action"], 200,
+                                   form=dict(otp_form["inputs"]) | {"otp": "000000"})
+    p5 = FormParser()
+    p5.feed(bad_html.decode())
+    assert "kc-otp-login-form" in p5.forms
+    time.sleep(1.2)
+    _, replay_html = mfa_browser.call(p5.forms["kc-otp-login-form"]["action"], 200,
+                                      form=dict(p5.forms["kc-otp-login-form"]["inputs"]) | {"otp": totp_code(totp_secret)})
+    p6 = FormParser()
+    p6.feed(replay_html.decode())
+    assert "kc-otp-login-form" in p6.forms
+    time.sleep(1.2)
+    # Next-window valid TOTP code upgrades session to aal2 without re-entering password
+    hdrs, stepup_body = mfa_browser.call(
+        p6.forms["kc-otp-login-form"]["action"], (200, 302, 303),
+        form=dict(p6.forms["kc-otp-login-form"]["inputs"]) | {"otp": totp_code(totp_secret, time.time() + 30)},
+    )
+    if "Location" not in hdrs:
+        err = re.findall(r'kc-feedback-text[^>]*>([^<]+)', stepup_body.decode(errors="replace"))
+        raise AssertionError(
+            f"Step-up OTP failed: totp_form_inputs={totp_form['inputs']} "
+            f"inputs={p6.forms['kc-otp-login-form']['inputs']} err={err} "
+            f"kc_logs={podman('logs', '--tail', '25', idp)}"
+        )
+    stepup_code = parse.parse_qs(parse.urlsplit(hdrs["Location"]).query)["code"][0]
+    stepup_tokens = mfa_browser.json(token_url, form={
+        "grant_type": "authorization_code", "client_id": "core-browser",
+        "redirect_uri": callback, "code": stepup_code, "code_verifier": v2,
+    })
+    _, stepup_claims = verify_jwt_signature(stepup_tokens["id_token"], jwks, stack.directory)
+    check(stepup_claims.get("acr") == "aal2",
+          "Keycloak rejects invalid/replayed OTP and upgrades aal1 session to acr=aal2 on step-up")
+
+    # Authenticated RFC 7662 introspection, RFC 7009 revocation, and RFC 8962 back-channel logout
+    api_cb = stack.identity_meta["api_callback"]
+    api_secret = stack.identity_meta["api_secret"]
+    api_browser = HTTP(origin, tls_context(stack.auth_ca.with_suffix(".crt")), cookies=True)
+    v_api = secrets.token_urlsafe(48)
+    _, html = api_browser.call(auth + "?" + parse.urlencode({
+        "client_id": "core-api-client", "response_type": "code", "scope": "openid core.registry.read",
+        "redirect_uri": api_cb, "state": secrets.token_urlsafe(32), "nonce": secrets.token_urlsafe(32),
+        "code_challenge_method": "S256", "code_challenge": b64(hashlib.sha256(v_api.encode()).digest()),
+    }))
+    p_api = FormParser()
+    p_api.feed(html.decode())
+    hdrs, _ = api_browser.call(p_api.forms["kc-form-login"]["action"], (302, 303),
+                               form={"username": "fixture-user", "password": password})
+    api_code = parse.parse_qs(parse.urlsplit(hdrs["Location"]).query)["code"][0]
+    api_tokens = api_browser.json(token_url, form={
+        "grant_type": "authorization_code", "client_id": "core-api-client", "client_secret": api_secret,
+        "redirect_uri": api_cb, "code": api_code, "code_verifier": v_api,
+    })
+    introspect_url = discovery["introspection_endpoint"]
+    revoke_url = discovery["revocation_endpoint"]
+    rs_secret = stack.identity_meta["rs_secret"]
+    # Audience isolation: non-audience client (core-api-client) cannot introspect core-api tokens
+    wrong_introspect = plain.json(introspect_url, form={
+        "client_id": "core-api-client", "client_secret": api_secret, "token": api_tokens["access_token"],
+    })
+    assert wrong_introspect.get("active") is False
+    # Intended resource server (core-api) introspects active token
+    active = plain.json(introspect_url, form={
+        "client_id": "core-api", "client_secret": rs_secret, "token": api_tokens["access_token"],
+    })
+    check(active.get("active") is True and active.get("client_id") == "core-api-client",
+          "Authenticated RFC 7662 introspection enforces audience isolation and reports active API token")
+    # Terminate active user session via Admin API -> triggers RFC 8962 back-channel logout & flips introspection inactive
+    plain.call(origin + "/admin/realms/booeluo/users/dbed48ce-ec4d-4ddb-8b22-51f46c638c6d/logout",
+               204, headers=admin_headers, data={})
+    inactive = plain.json(introspect_url, form={
+        "client_id": "core-api", "client_secret": rs_secret, "token": api_tokens["access_token"],
+    })
+    check(inactive.get("active") is False,
+          "Admin session termination immediately deactivates RFC 7662 token introspection")
+
+    def captured_logout_token():
+        log_file = sink_out / "requests.log"
+        assert log_file.exists()
+        raw = log_file.read_text(errors="replace")
+        match = re.search(r"logout_token=([A-Za-z0-9_.-]+)", raw)
+        assert match, f"waiting for back-channel logout_token (log={raw[-400:]!r})"
+        return match.group(1)
+
+    logout_jwt = wait(captured_logout_token)
+    _, logout_claims = verify_jwt_signature(logout_jwt, jwks, stack.directory)
+    check(
+        logout_claims.get("iss") == issuer and logout_claims.get("aud") == "core-api-client"
+        and logout_claims.get("sub") == "dbed48ce-ec4d-4ddb-8b22-51f46c638c6d"
+        and "http://schemas.openid.net/event/backchannel-logout" in logout_claims.get("events", {})
+        and "nonce" not in logout_claims and isinstance(logout_claims.get("sid"), str),
+        "Keycloak delivers RS256-signed RFC 8962 back-channel logout_token over verified TLS",
+    )
+
+    # Fresh login on core-api-client to verify authenticated RFC 7009 token revocation
+    api_browser2 = HTTP(origin, tls_context(stack.auth_ca.with_suffix(".crt")), cookies=True)
+    v_rev = secrets.token_urlsafe(48)
+    _, html = api_browser2.call(auth + "?" + parse.urlencode({
+        "client_id": "core-api-client", "response_type": "code", "scope": "openid core.registry.read",
+        "redirect_uri": api_cb, "state": secrets.token_urlsafe(32), "nonce": secrets.token_urlsafe(32),
+        "code_challenge_method": "S256", "code_challenge": b64(hashlib.sha256(v_rev.encode()).digest()),
+    }))
+    p_rev = FormParser()
+    p_rev.feed(html.decode())
+    hdrs, _ = api_browser2.call(p_rev.forms["kc-form-login"]["action"], (302, 303),
+                                form={"username": "fixture-user", "password": password})
+    rev_code = parse.parse_qs(parse.urlsplit(hdrs["Location"]).query)["code"][0]
+    rev_tokens = api_browser2.json(token_url, form={
+        "grant_type": "authorization_code", "client_id": "core-api-client", "client_secret": api_secret,
+        "redirect_uri": api_cb, "code": rev_code, "code_verifier": v_rev,
+    })
+    plain.call(revoke_url, 200, form={
+        "client_id": "core-api-client", "client_secret": api_secret,
+        "token": rev_tokens["refresh_token"], "token_type_hint": "refresh_token",
+    })
+    plain.json(token_url, 400, form={
+        "grant_type": "refresh_token", "client_id": "core-api-client",
+        "client_secret": api_secret, "refresh_token": rev_tokens["refresh_token"],
+    })
+    rev_inactive = plain.json(introspect_url, form={
+        "client_id": "core-api", "client_secret": rs_secret, "token": rev_tokens["access_token"],
+    })
+    check(rev_inactive.get("active") is False,
+          "Authenticated RFC 7009 revocation invalidates refresh token and deactivates introspection")
+
     stack.hardening(idp, "/bin/bash")
     stack.hardening(db, "/bin/sh")
     check(not json.loads(podman("inspect", db))[0]["HostConfig"]["PortBindings"],
@@ -551,9 +900,9 @@ def identity_acceptance(stack):
               podman("exec", db, "cat", "/proc/net/route").splitlines()[1:]),
           "PostgreSQL internal bridge has no IPv4 default route")
     _, html = browser.call(auth + "?" + parse.urlencode(pkce))
-    login = LoginForm()
-    login.feed(html.decode())
-    redirect, _ = browser.call(login.action, (302, 303),
+    p_final = FormParser()
+    p_final.feed(html.decode())
+    redirect, _ = browser.call(p_final.forms["kc-form-login"]["action"], (302, 303),
                                form={"username": "fixture-user", "password": password})
     new_code = parse.parse_qs(parse.urlsplit(redirect["Location"]).query)["code"][0]
     browser.json(token_url, 400, form=form | {"code": new_code, "code_verifier": secrets.token_urlsafe(48)})
@@ -561,7 +910,137 @@ def identity_acceptance(stack):
     return idp
 
 
-def lifecycle_acceptance(stack):
+def quadlet_systemd_acceptance(directory, keycloak_image):
+    instance = "security-it-" + secrets.token_hex(3)
+    vault_port = port()
+    kc_port = port()
+    ca_port = port()
+    rendered = directory / "quadlets"
+    rendered.mkdir(mode=0o700)
+    auth = directory / "q-auth"
+    db = directory / "q-db"
+    vault = directory / "q-vault"
+    raft = directory / "q-raft"
+    unseal_dir = directory / "q-unseal"
+    gpg_home = directory / "q-gpg"
+    for folder in (auth, auth / "import", db, db / "data", vault, raft, unseal_dir, gpg_home):
+        folder.mkdir(mode=0o700)
+
+    db_ca = create_ca(directory, "q-db-ca")
+    auth_ca = create_ca(directory, "q-auth-ca")
+    vault_ca = create_ca(directory, "q-vault-ca")
+    leaf(db / "server", "security-db", db_ca, "serverAuth", "DNS:security-db")
+    leaf(auth / "db-client", "keycloak", db_ca, "clientAuth")
+    leaf(auth / "server", "localhost", auth_ca, "serverAuth", "DNS:localhost")
+    command("openssl", "pkcs8", "-topk8", "-nocrypt", "-in", str(auth / "db-client.key"),
+            "-outform", "DER", "-out", str(auth / "db-client.der"))
+    (auth / "db-client.der").chmod(0o600)
+    shutil.copyfile(db_ca.with_suffix(".crt"), auth / "db-ca.crt")
+    shutil.copyfile(db_ca.with_suffix(".crt"), db / "client-ca.crt")
+    shutil.copyfile(ROOT / "deploy/postgres/pg_hba.conf", db / "pg_hba.conf")
+    write(db / "bootstrap-password", secrets.token_urlsafe(32))
+    shutil.copyfile(ROOT / "deploy/keycloak/realm.json", auth / "import/booeluo-realm.json")
+    kc_origin = f"https://localhost:{kc_port}"
+    write(auth / "keycloak.conf",
+          (ROOT / "deploy/keycloak/keycloak.conf.example").read_text().replace("https://localhost:18443", kc_origin))
+
+    leaf(vault / "server", "vault", vault_ca, "serverAuth", "IP:127.0.0.1")
+    shutil.copyfile(vault_ca.with_suffix(".crt"), vault / "transport-ca.crt")
+    leaf(directory / "q-operator", "operator", vault_ca, "clientAuth")
+    vault_url = f"https://127.0.0.1:{vault_port}"
+    write(vault / "bao.hcl",
+          (ROOT / "deploy/openbao/bao.hcl").read_text().replace("https://127.0.0.1:18200", vault_url))
+
+    gpg = ("gpg", "--homedir", str(gpg_home), "--batch", "--no-tty")
+    command(*gpg, "--pinentry-mode", "loopback", "--passphrase-fd", "0",
+            "--quick-generate-key", "Quadlet Lifecycle Acceptance", "rsa2048", "default", "1d", stdin=b"\n")
+    listing = command(*gpg, "--with-colons", "--list-keys")
+    fpr = next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
+    command(*gpg, "--pinentry-mode", "loopback", "--passphrase-fd", "0",
+            "--quick-add-key", fpr, "rsa2048", "encr", "1d", stdin=b"\n")
+    pub = directory / "q-gpg.pub"
+    command(*gpg, "--output", str(pub), "--export", fpr)
+    for f in (pub, vault_ca.with_suffix(".crt"), auth_ca.with_suffix(".crt"),
+              directory / "q-operator.crt", directory / "q-operator.key"):
+        f.chmod(0o600)
+
+    command(
+        sys.executable, "-B", str(ROOT / "scripts/render-quadlets.py"),
+        "--output", str(rendered), "--instance", instance,
+        "--vault-port", str(vault_port), "--keycloak-port", str(kc_port), "--ca-port", str(ca_port),
+        "--vault-storage", str(raft),
+        "--auth-runtime", str(auth), "--db-runtime", str(db), "--vault-runtime", str(vault),
+        "--keycloak-image", keycloak_image,
+    )
+    env = os.environ.copy()
+    env.update({
+        "SECURITY_INSTANCE": instance,
+        "SECURITY_VAULT_URL": vault_url,
+        "SECURITY_VAULT_CA": str(vault_ca.with_suffix(".crt")),
+        "SECURITY_VAULT_OPERATOR_CERT": str(directory / "q-operator.crt"),
+        "SECURITY_VAULT_OPERATOR_KEY": str(directory / "q-operator.key"),
+        "SECURITY_UNSEAL_DIR": str(unseal_dir),
+        "SECURITY_GPG_HOME": str(gpg_home),
+        "SECURITY_GPG_PUBLIC_KEY": str(pub),
+        "SECURITY_GPG_FINGERPRINT": fpr,
+        "SECURITY_OIDC_ISSUER": kc_origin + "/realms/booeluo",
+        "SECURITY_OIDC_CA": str(auth_ca.with_suffix(".crt")),
+        "SECURITY_READY_TIMEOUT": "120",
+    })
+
+    def ctl(*args, expect=0):
+        proc = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/securityctl.py"), *args],
+                              env=env, capture_output=True, text=True, timeout=180, check=False)
+        if proc.returncode != expect:
+            raise AssertionError(f"securityctl {args} exited {proc.returncode}: {proc.stdout}\n{proc.stderr}")
+        return proc.stdout
+
+    try:
+        ctl("install-quadlets", "--from", str(rendered))
+        ctl("up")
+        # Repeated up is idempotent and preserves cluster identity
+        ctl("up")
+        status_out = ctl("status")
+        check("OpenBao:" in status_out and "Keycloak:" in status_out and "Aggregate: ready" in status_out,
+              "Isolated Quadlet installation starts cleanly and reports component and aggregate readiness")
+        logs_out = ctl("logs")
+        check(bool(logs_out.strip()), "Lifecycle logs command returns journalctl output for isolated instance")
+
+        cluster_before = json.loads((unseal_dir / "instance.json").read_text())["cluster_id"]
+        ctl("down")
+        ctl("up")
+        ctl("restart")
+        cluster_after = json.loads((unseal_dir / "instance.json").read_text())["cluster_id"]
+        check(cluster_before == cluster_after,
+              "Repeated Quadlet down/up/restart cycles preserve persistent OpenBao Raft cluster identity")
+
+        # Independent component outage and recovery under systemd --user
+        command("systemctl", "--user", "stop", f"{instance}-openbao.service")
+        degraded = ctl("status", expect=1)
+        check("OpenBao: unit=inactive" in degraded and "Keycloak: unit=active" in degraded
+              and "Aggregate: degraded" in degraded,
+              "OpenBao outage leaves Keycloak running and status reports component-level degradation")
+        command("systemctl", "--user", "start", f"{instance}-openbao.service")
+        ctl("unseal")
+        recovered = ctl("status")
+        check("Aggregate: ready" in recovered,
+              "OpenBao recovers independently via scripted unseal without restarting Keycloak")
+
+        command("systemctl", "--user", "stop", f"{instance}-keycloak.service")
+        degraded_kc = ctl("status", expect=1)
+        check("OpenBao: unit=active" in degraded_kc and "sealed=False" in degraded_kc
+              and "Keycloak: unit=inactive" in degraded_kc,
+              "Keycloak outage leaves OpenBao running and unsealed")
+    finally:
+        subprocess.run([sys.executable, "-B", str(ROOT / "scripts/securityctl.py"), "uninstall-quadlets"],
+                       env=env, capture_output=True, timeout=60, check=False)
+        for net in (f"systemd-{instance}-identity", f"systemd-{instance}-vault"):
+            subprocess.run(["podman", "network", "rm", "-f", net], capture_output=True, check=False)
+        subprocess.run(["gpgconf", "--homedir", str(gpg_home), "--kill", "gpg-agent"],
+                       capture_output=True, check=False)
+
+
+def lifecycle_acceptance(stack, keycloak_image=None):
     sys.path.insert(0, str(ROOT / "scripts"))
     import securityctl
 
@@ -606,6 +1085,8 @@ def lifecycle_acceptance(stack):
         else:
             raise AssertionError(f"expected failure: {expected}")
 
+    locked_gpg_home = stack.directory / "gpg-passphrase"
+    locked_gpg_home.mkdir(mode=0o700)
     try:
         with patch.dict(os.environ, env):
             with ThreadPoolExecutor(2) as workers:
@@ -643,10 +1124,33 @@ def lifecycle_acceptance(stack):
                                     capture_output=True, timeout=15, check=False)
             check(failed.returncode == 1 and b"sealed=True" in failed.stdout,
                   "Lifecycle status reports sealed state and exits nonzero")
+
+            # Cold-agent verification: kill gpg-agent, then test missing tmpfs home, passphrase-locked key, and unattended tmpfs key
+            command("gpgconf", "--homedir", str(gpg_home), "--kill", "gpg-agent")
+            with patch.dict(os.environ, {"SECURITY_GPG_HOME": str(stack.directory / "missing-gpg-after-reboot")}):
+                expect_failure(lambda: securityctl.GPG(), "cold host restarts clear tmpfs")
+            locked_gpg = ("gpg", "--homedir", str(locked_gpg_home), "--batch", "--no-tty")
+            pw = secrets.token_urlsafe(24).encode() + b"\n"
+            command(*locked_gpg, "--pinentry-mode", "loopback", "--passphrase-fd", "0",
+                    "--quick-generate-key", "Locked Acceptance Key", "rsa2048", "default", "1d", stdin=pw)
+            locked_list = command(*locked_gpg, "--with-colons", "--list-keys")
+            locked_fpr = next(line.split(":")[9] for line in locked_list.splitlines() if line.startswith("fpr:"))
+            command(*locked_gpg, "--pinentry-mode", "loopback", "--passphrase-fd", "0",
+                    "--quick-add-key", locked_fpr, "rsa2048", "encr", "1d", stdin=pw)
+            locked_pub = stack.directory / "locked-gpg.pub"
+            command(*locked_gpg, "--output", str(locked_pub), "--export", locked_fpr)
+            locked_pub.chmod(0o600)
+            command("gpgconf", "--homedir", str(locked_gpg_home), "--kill", "gpg-agent")
+            with patch.dict(os.environ, {"SECURITY_GPG_HOME": str(locked_gpg_home),
+                                         "SECURITY_GPG_PUBLIC_KEY": str(locked_pub),
+                                         "SECURITY_GPG_FINGERPRINT": locked_fpr}):
+                expect_failure(lambda: securityctl.GPG().preflight(), "requires interactive unlock")
+            check(True, "Cold-restart GPG check reports missing tmpfs key-provider and locked passphrase keys explicitly")
+
             output = command(sys.executable, "-B", str(ROOT / "scripts/securityctl.py"), "unseal")
             check("unsealed and instance verified" in output and
                   clients["operator"].json("/v1/sys/health")["cluster_id"] == state["cluster_id"],
-                  "Lifecycle CLI unseals and preserves cluster identity after restart")
+                  "Lifecycle CLI unseals after cold gpg-agent kill and preserves cluster identity")
 
             _, empty_clients, empty_url, empty_ca = stack.vault("replacement")
             empty_ca.chmod(0o600)
@@ -659,8 +1163,13 @@ def lifecycle_acceptance(stack):
                 expect_failure(bootstrap, "local state exists")
                 check(not empty_clients["operator"].json("/v1/sys/health", 501)["initialized"],
                       "Lifecycle never reinitializes missing storage with existing state")
+        if keycloak_image:
+            quadlet_dir = stack.directory / "quadlet-live"
+            quadlet_dir.mkdir(mode=0o700)
+            quadlet_systemd_acceptance(quadlet_dir, keycloak_image)
     finally:
         command("gpgconf", "--homedir", str(gpg_home), "--kill", "gpg-agent")
+        command("gpgconf", "--homedir", str(locked_gpg_home), "--kill", "gpg-agent")
 
 
 
@@ -686,7 +1195,7 @@ def main():
         stack = Stack(Path(directory), args.keycloak_image)
         try:
             if args.only == "lifecycle":
-                lifecycle_acceptance(stack)
+                lifecycle_acceptance(stack, args.keycloak_image)
                 return
             vault = vault_acceptance(stack) if args.only != "identity" else None
             idp = identity_acceptance(stack) if args.only != "vault" else None
@@ -706,7 +1215,7 @@ def main():
                 fixture.mkdir(mode=0o700)
                 lifecycle_stack = Stack(fixture, None)
                 try:
-                    lifecycle_acceptance(lifecycle_stack)
+                    lifecycle_acceptance(lifecycle_stack, args.keycloak_image)
                 finally:
                     lifecycle_stack.close()
         except Exception:
