@@ -28,9 +28,8 @@ Distribution responsibility and has not been qualified.
      `keycloak`. Put [realm.json](../deploy/keycloak/realm.json) in `import/`
      and replace the fixture redirect with the exact qualified Core callback.
      No fixture users or production credentials belong in the realm template.
-     Use Keycloak's documented temporary administrator bootstrap from protected
-     tmpfs with the regular server stopped for offline bootstrap; remove the
-     temporary access after provisioning an approved administrator.
+     Follow [First login](first-login.md#keycloak-sign-in-as-an-administrator)
+     to create the temporary administrator before the first start.
    - **DB:** `server.crt` (DNS SAN `security-db`), `server.key`,
      `client-ca.crt`, `pg_hba.conf` from [deploy/postgres](../deploy/postgres),
      an initial random `bootstrap-password` file for image initialization,
@@ -88,6 +87,7 @@ swap/dump prevention remains necessary.
 Bootstrap uses the initial root token only to enable KV v2, PKI and certificate
 auth and install the operator and example Backend policies. The operator
 certificate login and its read access are verified before root is revoked.
+For the operator login command, see [First login](first-login.md#openbao-sign-in-with-your-operator-certificate).
 No production CA, Backend cert role or provider credential is auto-created.
 A reviewed, separately authorized operator ceremony must establish issuers
 and per-workload roles before granting real workloads access. The default audit
