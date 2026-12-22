@@ -3,6 +3,12 @@ http-enabled=false
 https-certificate-file=/run/security/server.crt
 https-certificate-key-file=/run/security/server.key
 https-port=8443
+# Enable optional mTLS for workload client authentication (client-x509) without
+# requiring client certificates from browser SSO flows:
+# https-client-auth=request
+# https-trust-store-file=/run/security/workload-truststore.p12
+# https-trust-store-password=REPLACE_WITH_TRUSTSTORE_PASSWORD
+# https-trust-store-type=PKCS12
 db=postgres
 db-username=keycloak
 db-url=jdbc:postgresql://security-db:5432/keycloak?sslmode=verify-full&sslrootcert=/run/security/db-ca.crt&sslcert=/run/security/db-client.crt&sslkey=/run/security/db-client.der
