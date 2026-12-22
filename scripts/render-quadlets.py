@@ -6,8 +6,14 @@ from pathlib import Path
 import re
 import stat
 
-from securityctl import Failure, ROOT, protected_path, run, validate_instance
+from securityctl import Failure, ROOT, protected_path, run, validate_ca_bundle, validate_instance
 from pki import current_generation, tmpfs, validate, validated_state
+
+
+def valid_alias(raw, label):
+    if not isinstance(raw, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", raw):
+        raise Failure(f"invalid {label} network alias")
+    return raw
 
 
 def valid_port(raw, label):
@@ -44,6 +50,10 @@ def main():
                         help="persistent host directory for OpenBao Raft (defaults to named Quadlet volume)")
     parser.add_argument("--platform-network",
                         help="optional existing internal Podman network shared with Core/Backend")
+    parser.add_argument("--keycloak-alias", default="security-keycloak",
+                        help="DNS alias for Keycloak when --platform-network is configured")
+    parser.add_argument("--vault-alias", default="security-openbao",
+                        help="DNS alias for OpenBao when --platform-network is configured")
     parser.add_argument("--pki-mode", choices=("standalone", "external-file", "external-spiffe"))
     parser.add_argument("--ca-only", action="store_true", help="render just the standalone CA before enrollment")
     parser.add_argument("--managed-vault-tls", action="store_true",
@@ -71,6 +81,10 @@ def main():
         if len({vault_port, keycloak_port, ca_port}) != 3:
             raise Failure("OpenBao, Keycloak, and CA ports must be distinct")
         platform_line = validate_platform_network(args.platform_network) if args.platform_network else ""
+        keycloak_alias = valid_alias(args.keycloak_alias, "Keycloak")
+        vault_alias = valid_alias(args.vault_alias, "OpenBao")
+        if platform_line and keycloak_alias == vault_alias:
+            raise Failure("Keycloak and OpenBao platform network aliases must be distinct")
         values = {
             "REPO": str(ROOT),
             "INSTANCE": instance,
@@ -78,6 +92,8 @@ def main():
             "KEYCLOAK_PORT": keycloak_port,
             "CA_PORT": ca_port,
             "PLATFORM_NETWORK": platform_line,
+            "KEYCLOAK_ALIAS": f"NetworkAlias={keycloak_alias}" if platform_line else "",
+            "VAULT_ALIAS": f"NetworkAlias={vault_alias}" if platform_line else "",
         }
         use_volume = True
         if args.vault_storage:
@@ -113,7 +129,7 @@ def main():
                 vault = Path(values["VAULT_RUNTIME"])
                 validate(current_generation(vault), "server", args.vault_server_identity)
                 protected_path(vault / "bao-pki.hcl")
-                protected_path(vault / "transport-ca.crt")
+                validate_ca_bundle(protected_path(vault / "transport-ca.crt").read_text(encoding="utf-8"))
         if args.pki_mode == "standalone":
             if not (args.ca_state and args.ca_password_dir):
                 raise Failure("standalone requires CA state, password directory and validated vault TLS")
@@ -171,8 +187,12 @@ def main():
             content = template.read_text()
             if platform_line:
                 content = content.replace("#@PLATFORM_NETWORK@", platform_line)
+                content = content.replace("#@KEYCLOAK_ALIAS@", values["KEYCLOAK_ALIAS"])
+                content = content.replace("#@VAULT_ALIAS@", values["VAULT_ALIAS"])
             else:
                 content = content.replace("#@PLATFORM_NETWORK@\n", "")
+                content = content.replace("#@KEYCLOAK_ALIAS@\n", "")
+                content = content.replace("#@VAULT_ALIAS@\n", "")
             result = re.sub(r"@([A-Z_]+)@", lambda match: values[match.group(1)], content)
             if template.name == "security-openbao.container.in" and managed_tls:
                 result = result.replace("Exec=server -config=/run/security/bao.hcl",

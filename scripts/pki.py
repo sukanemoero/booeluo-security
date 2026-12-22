@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-from securityctl import Failure, ROOT, protected_path, run, locked
+from securityctl import Failure, ROOT, protected_path, run, locked, validate_ca_bundle
 
 DEPLOY = ROOT / "deploy/pki"
 STEP_IMAGE = (DEPLOY / "step-ca.image").read_text().strip()
@@ -129,13 +129,16 @@ def check_name(kind, identity):
 
 def matches_san(cert, name, value):
     result = run("openssl", "x509", "-in", str(cert), "-noout", "-ext", "subjectAltName").decode()
-    actual = {field.strip() for field in ",".join(result.splitlines()[1:]).split(",")}
-    if name == "IP Address":
-        addresses = [field.split(":", 1)[1] for field in actual if field.startswith("IP Address:")]
-        return any(ipaddress.ip_address(address) == ipaddress.ip_address(value) for address in addresses)
-    if name == "DNS":
-        return all(field.startswith("DNS:") for field in actual) and any(
-            field.lower() == f"dns:{value.lower()}" for field in actual)
+    actual = {field.strip() for field in ",".join(result.splitlines()[1:]).split(",") if field.strip()}
+    if name in ("IP Address", "DNS"):
+        if not actual or not all(field.startswith(("DNS:", "IP Address:")) for field in actual):
+            return False
+        if any(field.startswith("DNS:") and "*" in field for field in actual):
+            return False
+        if name == "IP Address":
+            addresses = [field.split(":", 1)[1] for field in actual if field.startswith("IP Address:")]
+            return any(ipaddress.ip_address(address) == ipaddress.ip_address(value) for address in addresses)
+        return any(field.lower() == f"dns:{value.lower()}" for field in actual)
     return actual == {f"URI:{value}"}
 
 
@@ -292,6 +295,39 @@ def renew(config_path):
     if errors:
         raise Failure(f"renewal failed for entries {', '.join(errors)}; check issuer reachability and protected files")
 
+def build_truststore(ca_bundle, destination, password_file):
+    bundle_path = protected_path(ca_bundle)
+    pem = bundle_path.read_text(encoding="utf-8")
+    validate_ca_bundle(pem)
+    blocks = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", pem, re.S)
+    pw_path = tmpfs(password_file, False)
+    pw_raw = pw_path.read_text(encoding="utf-8")
+    pw_val = pw_raw.rstrip("\r\n")
+    if len(pw_val) < 16 or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in pw_val):
+        raise Failure("truststore password file must contain >= 16 printable non-whitespace characters")
+    dest = Path(destination)
+    if dest.is_symlink() or dest.is_dir():
+        raise Failure("truststore destination must be a file path on tmpfs")
+    parent = tmpfs(dest.parent, True)
+    with locked(parent):
+        with tempfile.TemporaryDirectory(prefix=".truststore-", dir=parent) as stage_raw:
+            stage = Path(stage_raw)
+            os.chmod(stage, 0o700)
+            out_store = stage / "truststore.p12"
+            for idx, block in enumerate(blocks, 1):
+                cert_file = stage / f"ca-{idx}.crt"
+                cert_file.write_text(block + "\n", encoding="utf-8")
+                cert_file.chmod(0o600)
+                run(
+                    "keytool", "-importcert", "-noprompt", "-trustcacerts",
+                    "-alias", f"ca-{idx}", "-file", str(cert_file),
+                    "-keystore", str(out_store), "-storetype", "PKCS12",
+                    "-storepass:file", str(pw_path),
+                )
+            out_store.chmod(0o600)
+            os.replace(out_store, dest)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -320,6 +356,10 @@ def main():
     reload_task.add_argument("--container", default="systemd-security-openbao")
     rotation = sub.add_parser("renew")
     rotation.add_argument("--config", type=Path, required=True)
+    truststore = sub.add_parser("build-truststore")
+    truststore.add_argument("--ca-bundle", type=Path, required=True)
+    truststore.add_argument("--destination", type=Path, required=True)
+    truststore.add_argument("--password-file", type=Path, required=True)
     args = parser.parse_args()
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -337,6 +377,8 @@ def main():
         elif args.action == "reload-openbao":
             validate(current_generation(args.destination), "server", args.identity)
             reload_openbao(args.destination, args.container)
+        elif args.action == "build-truststore":
+            build_truststore(args.ca_bundle, args.destination, args.password_file)
         else:
             renew(args.config)
     except (Failure, KeyError, ValueError, OSError, subprocess.TimeoutExpired) as exc:

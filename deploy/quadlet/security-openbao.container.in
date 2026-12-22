@@ -6,6 +6,7 @@ Image=docker.io/openbao/openbao@sha256:e4041d79e8d97bb94101afcaf3aee114717f4173c
 Pull=never
 Network=@INSTANCE@-vault.network
 #@PLATFORM_NETWORK@
+#@VAULT_ALIAS@
 PublishPort=127.0.0.1:@VAULT_PORT@:8200
 Label=io.booeluo.security.instance=@INSTANCE@
 User=100:100

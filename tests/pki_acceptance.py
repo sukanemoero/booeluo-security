@@ -292,14 +292,36 @@ def generated_units(directory, active, ca_state, passwords, ca_image, keycloak_i
             "--pki-mode", "external-spiffe",
         ))
         custom_out = private(directory, "quadlet-custom-instance")
-        command(sys.executable, "-B", str(script), "--output", str(custom_out), "--instance", "security-custom",
-                "--vault-port", "18210", "--keycloak-port", "18453", "--ca-port", "19010",
-                "--vault-runtime", str(active), "--auth-runtime", str(auth), "--db-runtime", str(db),
-                "--keycloak-image", keycloak_image, "--pki-mode", "external-file")
-        command("env", f"QUADLET_UNIT_DIRS={custom_out}", "systemd-analyze", "--user", "--generators=true",
-                "verify", "security-custom-db.service", "security-custom-keycloak.service",
-                "security-custom-openbao.service")
-    check(True, "Quadlet generator validates all modes, custom instances, and prevents silent provider fallback")
+        platform_net = "booeluo-pki-plat-" + secrets.token_hex(4)
+        podman("network", "create", "--internal", platform_net)
+        try:
+            command(sys.executable, "-B", str(script), "--output", str(custom_out), "--instance", "security-custom",
+                    "--vault-port", "18210", "--keycloak-port", "18453", "--ca-port", "19010",
+                    "--platform-network", platform_net,
+                    "--keycloak-alias", "security-idp", "--vault-alias", "security-vault",
+                    "--vault-runtime", str(active), "--auth-runtime", str(auth), "--db-runtime", str(db),
+                    "--keycloak-image", keycloak_image, "--pki-mode", "external-file")
+            command("env", f"QUADLET_UNIT_DIRS={custom_out}", "systemd-analyze", "--user", "--generators=true",
+                    "verify", "security-custom-db.service", "security-custom-keycloak.service",
+                    "security-custom-openbao.service")
+            assert f"Network={platform_net}" in (custom_out / "security-custom-keycloak.container").read_text()
+            assert "NetworkAlias=security-idp" in (custom_out / "security-custom-keycloak.container").read_text()
+            assert "NetworkAlias=security-vault" in (custom_out / "security-custom-openbao.container").read_text()
+        finally:
+            podman("network", "rm", platform_net)
+        # Invalid non-CA transport-ca.crt fails render-quadlets validation
+        bad_transport_dir = private(directory, "quadlet-bad-transport-ca")
+        shutil.copytree(active, bad_transport_dir / "vault", symlinks=True)
+        shutil.copyfile(pki.current_generation(active) / "server.crt", bad_transport_dir / "vault/transport-ca.crt")
+        (bad_transport_dir / "vault/transport-ca.crt").chmod(0o600)
+        bad_ca_out = private(directory, "quadlet-bad-ca-out")
+        rejected(lambda: command(
+            sys.executable, "-B", str(script), "--output", str(bad_ca_out),
+            "--vault-runtime", str(bad_transport_dir / "vault"),
+            "--auth-runtime", str(auth), "--db-runtime", str(db),
+            "--keycloak-image", keycloak_image, "--pki-mode", "external-file",
+        ))
+    check(True, "Quadlet generator validates all modes, platform-network aliases, trust bundles, and prevents silent fallback")
 
 
 
@@ -409,6 +431,52 @@ def exercise(directory, ca_image, keycloak_image):
                 "-out", str(external / "server.crt"))
         rejected(lambda: pki.activate(external, active, "server", "127.0.0.1"))
         check(True, "Expired external certificate fails activation")
+
+        # Dual DNS+IP server leaf (for mesh/platform DNS + loopback probes) passes; wildcard and URI-mixed fail
+        dual = private(directory, "dual-san-server")
+        leaf(dual / "server", "openbao.internal", ext, "serverAuth", "DNS:openbao.internal,IP:127.0.0.1")
+        shutil.copyfile(ext.with_suffix(".crt"), dual / "ca.crt")
+        (dual / "ca.crt").chmod(0o600)
+        pki.validate(dual, "server", "127.0.0.1")
+        pki.validate(dual, "server", "openbao.internal")
+        wildcard = private(directory, "wildcard-server")
+        leaf(wildcard / "server", "wildcard", ext, "serverAuth", "DNS:*.example.internal")
+        shutil.copyfile(ext.with_suffix(".crt"), wildcard / "ca.crt")
+        (wildcard / "ca.crt").chmod(0o600)
+        rejected(lambda: pki.validate(wildcard, "server", "openbao.example.internal"))
+        mixed = private(directory, "mixed-uri-server")
+        leaf(mixed / "server", "mixed", ext, "serverAuth", f"DNS:openbao.internal,URI:{ACTOR}")
+        shutil.copyfile(ext.with_suffix(".crt"), mixed / "ca.crt")
+        (mixed / "ca.crt").chmod(0o600)
+        rejected(lambda: pki.validate(mixed, "server", "openbao.internal"))
+        check(True, "Server SAN validation accepts dual DNS+IP leaves and rejects wildcard or URI-mixed SANs")
+
+        # Multi-CA PKCS#12 truststore builder for Keycloak workload CA rotation overlap
+        ts_dir = private(directory, "truststore-test")
+        ext2 = create_ca(directory, "external-root-2")
+        ts_bundle = ts_dir / "overlap.pem"
+        write(ts_bundle, ext.with_suffix(".crt").read_text() + ext2.with_suffix(".crt").read_text())
+        ts_pw = ts_dir / "store.pw"
+        write(ts_pw, secrets.token_urlsafe(24) + "\n")
+        ts_out = ts_dir / "workload-truststore.p12"
+        pki.build_truststore(ts_bundle, ts_out, ts_pw)
+        assert (ts_out.stat().st_mode & 0o777) == 0o600
+        ts_list = command("keytool", "-list", "-keystore", str(ts_out), "-storetype", "PKCS12",
+                          "-storepass:file", str(ts_pw))
+        assert "ca-1" in ts_list and "ca-2" in ts_list
+        # Atomic replacement with single CA removes old alias
+        single_bundle = ts_dir / "single.pem"
+        shutil.copyfile(ext2.with_suffix(".crt"), single_bundle)
+        single_bundle.chmod(0o600)
+        pki.build_truststore(single_bundle, ts_out, ts_pw)
+        ts_list2 = command("keytool", "-list", "-keystore", str(ts_out), "-storetype", "PKCS12",
+                           "-storepass:file", str(ts_pw))
+        assert "ca-1" in ts_list2 and "ca-2" not in ts_list2
+        short_pw = ts_dir / "short.pw"
+        write(short_pw, "too-short\n")
+        rejected(lambda: pki.build_truststore(single_bundle, ts_out, short_pw))
+        rejected(lambda: pki.build_truststore(dual / "server.crt", ts_out, ts_pw))
+        check(True, "PKCS#12 truststore builder validates multi-CA bundles, uses password files, and rotates atomically")
         if keycloak_image:
             generated_units(directory, active, ca_state, passwords, ca_image, keycloak_image)
     finally:
