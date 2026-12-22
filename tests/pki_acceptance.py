@@ -234,7 +234,15 @@ def ca_rotation_overlap(stack):
     new_tok = new_client.json("/v1/auth/cert/login", data={"name": "overlap-worker"})["auth"]["client_token"]
     assert new_client.json("/v1/kv/data/overlap-worker", token=new_tok)["data"]["data"]["value"] == "overlap-secret"
     rejected(lambda: http_client(url, new_root, worker_old).json("/v1/auth/cert/login", data={"name": "overlap-worker"}))
-    check(True, "Retiring old CA after overlap rejects old-CA certificates while new-CA certificates continue working")
+    # Live TLS handshake rejects expired client certificate from the trusted CA
+    expired_worker = private(stack.directory, "overlap-worker-expired")
+    leaf(expired_worker / "client", "worker-expired", ca_new, "clientAuth", f"URI:{ACTOR}")
+    command("openssl", "x509", "-req", "-in", str(expired_worker / "client.csr"),
+            "-CA", str(ca_new.with_suffix(".crt")), "-CAkey", str(ca_new.with_suffix(".key")),
+            "-set_serial", "0x55aa77", "-not_before", "20200101000000Z", "-not_after", "20200102000000Z",
+            "-extfile", str(expired_worker / "client.ext"), "-out", str(expired_worker / "client.crt"))
+    rejected(lambda: http_client(url, new_root, expired_worker).json("/v1/auth/cert/login", data={"name": "overlap-worker"}))
+    check(True, "Retiring old CA rejects old-CA certificates and live mTLS rejects expired client certificates")
 
 
 

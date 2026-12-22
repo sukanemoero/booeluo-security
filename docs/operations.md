@@ -32,7 +32,9 @@ ingress.
 Populate the three `0700` tmpfs runtime directories (`0600` private keys):
 
 - **Vault (`--vault-runtime`):** `bao.hcl` (or `bao-pki.hcl` for managed TLS),
-  `server.crt`, `server.key`, `transport-ca.crt`.
+  `server.crt`, `server.key`, `transport-ca.crt`. The OpenBao Quadlet keeps a
+  read-only container root with a bounded `noexec,nosuid,nodev` tmpfs at `/tmp`
+  (`64m`) for transient Raft snapshot staging.
 - **Auth (`--auth-runtime`):** `keycloak.conf` from
   [keycloak.conf.example](../deploy/keycloak/keycloak.conf.example), `server.crt`,
   `server.key`, `db-ca.crt`, `db-client.crt`, `db-client.der` (PKCS#8), optional
@@ -138,8 +140,17 @@ records are missing or mismatched—`securityctl.py` refuses to reinitialize
 existing state and fails closed on tampered, wrong-permission, missing, or
 cluster-mismatched records.
 
+For backups, authenticate with the `security-operator` client certificate (no
+root token) to capture `GET /v1/sys/storage/raft/snapshot` and encrypt the
+snapshot with OpenPGP before storing it outside Git. To restore onto a fresh
+same-version instance, initialize temporarily, stream the decrypted snapshot to
+`POST /v1/sys/storage/raft/snapshot-force`, restart OpenBao, and unseal using
+the original 2-of-3 GPG-encrypted Shamir shares (`cluster_id`, operator
+authentication, and KV data are restored and the temporary bootstrap root token
+is invalidated).
+
 For interrupted bootstrap, lost shares, or upgrades, preserve the Raft state,
-all unseal markers, and backup shares; verify recovery or upgrade procedures on
-an isolated same-version instance before switching production traffic.
-Production backup/restore, HA clustering, and KMS/HSM auto-unseal remain
-unqualified release gates.
+all unseal markers, and encrypted snapshot backups; verify recovery or upgrade
+procedures on an isolated same-version instance before switching production
+traffic. Multi-node HA clustering and KMS/HSM auto-unseal remain unqualified
+release gates.

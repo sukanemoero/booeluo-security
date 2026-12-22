@@ -220,7 +220,7 @@ class Stack:
               and fields["NoNewPrivs"].strip() == "1" and fields["Seccomp"].strip() == "2",
               f"{name.rsplit(chr(45), 1)[-1]} effective non-root/capabilities/NNP/seccomp")
 
-    def vault(self, instance=None):
+    def vault(self, instance=None, *, reuse_ca=None):
         directory = self.directory
         if instance:
             directory /= instance
@@ -229,7 +229,7 @@ class Stack:
         runtime.mkdir(mode=0o700)
         state = directory / "raft"
         state.mkdir(mode=0o700)
-        vault_ca = create_ca(self.directory, "vault-transport")
+        vault_ca = reuse_ca or create_ca(directory, "vault-transport")
         leaf(runtime / "server", "vault", vault_ca, "serverAuth", "IP:127.0.0.1")
         shutil.copyfile(vault_ca.with_suffix(".crt"), runtime / "transport-ca.crt")
         for name in ("operator", "worker", "other", "frontend", "core"):
@@ -241,6 +241,7 @@ class Stack:
         self.entry_args = {"openbao": ["server", "-config=/run/security/bao.hcl"]}
         name = self.start("openbao", self.network("vault" if not instance else instance),
                           "--entrypoint", "/usr/bin/bao",
+                          "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,mode=1777,size=64m",
                           "--volume", f"{runtime}:/run/security:ro,Z",
                           "--volume", f"{state}:/bao/state:rw,Z", publish=f"{host_port}:8200", instance=instance)
         clients = {who: HTTP(url, tls_context(vault_ca.with_suffix(".crt"), directory / who))
@@ -343,10 +344,13 @@ class Stack:
         return idp, dbname, origin, callback, password, browser
 
 
-def peer_handshake(stack, client_keypair, app_ca, server_name="127.0.0.1"):
+def peer_handshake(stack, client_keypair, app_ca, server_name="127.0.0.1", *, crl=None):
     server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.load_cert_chain(stack.directory / "vault/server.crt", stack.directory / "vault/server.key")
     server.load_verify_locations(cafile=str(app_ca))
+    if crl is not None:
+        server.load_verify_locations(cafile=str(crl))
+        server.verify_flags |= ssl.VERIFY_CRL_CHECK_LEAF
     server.verify_mode = ssl.CERT_REQUIRED
     client = tls_context(stack.directory / "vault-transport.crt", client_keypair)
 
@@ -488,7 +492,20 @@ def vault_acceptance(stack):
             raise
     else:
         raise AssertionError("revoked certificate accepted with current CRL")
-    check(True, "OpenBao PKI revocation available through current CRL")
+    # Live TLS handshake with VERIFY_CRL_CHECK_LEAF rejects the revoked cert and accepts an active cert
+    active_cert = stack.directory / "application-active"
+    active_res = worker.json("/v1/pki/sign/backend-example",
+                             data={"csr": csr(active_cert, "backend.example.internal"), "ttl": "5m"},
+                             token=worker_token)["data"]
+    write(active_cert.with_suffix(".crt"), active_res["certificate"])
+    peer_handshake(stack, active_cert, app_ca, crl=crlfile)
+    try:
+        peer_handshake(stack, cert, app_ca, crl=crlfile)
+    except (ssl.SSLError, ConnectionError):
+        pass
+    else:
+        raise AssertionError("live CRL-enforcing TLS handshake accepted revoked certificate")
+    check(True, "OpenBao PKI revocation enforced by current CRL in OpenSSL and live mTLS handshakes")
     worker.json("/v1/auth/token/renew-self", data={}, token=worker_token)
     worker.json("/v1/auth/token/revoke-self", 204, data={}, token=worker_token)
     worker.json("/v1/kv/data/provider-example", 403, token=worker_token)
@@ -801,6 +818,97 @@ def identity_acceptance(stack):
     check(stepup_claims.get("acr") == "aal2",
           "Keycloak rejects invalid/replayed OTP and upgrades aal1 session to acr=aal2 on step-up")
 
+    # Real recovery-code enrollment, single-use recovery step-up after losing TOTP, and replay denial
+    mfa_uid = "f4c1a8b2-9e73-4c11-a05b-2c9d8e4f1a22"
+    mfa_user_doc = plain.json(origin + f"/admin/realms/booeluo/users/{mfa_uid}", headers=admin_headers)
+    mfa_user_doc["requiredActions"] = ["CONFIGURE_RECOVERY_AUTHN_CODES"]
+    plain.call(origin + f"/admin/realms/booeluo/users/{mfa_uid}", 204, method="PUT",
+               headers=admin_headers, data=mfa_user_doc)
+    plain.call(origin + f"/admin/realms/booeluo/users/{mfa_uid}/logout", 204, headers=admin_headers, data={})
+
+    rec_browser = HTTP(origin, tls_context(stack.auth_ca.with_suffix(".crt")), cookies=True)
+    v_rec = secrets.token_urlsafe(48)
+    _, html = rec_browser.call(auth + "?" + parse.urlencode({
+        "client_id": "core-browser", "response_type": "code", "scope": "openid",
+        "redirect_uri": callback, "state": secrets.token_urlsafe(32), "nonce": secrets.token_urlsafe(32),
+        "code_challenge_method": "S256", "code_challenge": b64(hashlib.sha256(v_rec.encode()).digest()),
+    }))
+    p_rec1 = FormParser()
+    p_rec1.feed(html.decode())
+    hdrs, html = rec_browser.call(p_rec1.forms["kc-form-login"]["action"], (200, 302, 303),
+                                  form={"username": "mfa-user", "password": stack.identity_meta["mfa_password"]})
+    if "Location" in hdrs:
+        _, html = rec_browser.call(hdrs["Location"], 200)
+    p_rec2 = FormParser()
+    p_rec2.feed(html.decode())
+    rec_form = p_rec2.forms["kc-recovery-codes-settings-form"]
+    recovery_codes = [c for c in re.split(r"##|,|\s+", rec_form["inputs"]["generatedRecoveryAuthnCodes"].strip()) if c]
+    assert len(recovery_codes) >= 2
+    hdrs, _ = rec_browser.call(rec_form["action"], (302, 303), form={
+        "generatedRecoveryAuthnCodes": rec_form["inputs"]["generatedRecoveryAuthnCodes"],
+        "generatedAt": rec_form["inputs"]["generatedAt"],
+        "userLabel": rec_form["inputs"].get("userLabel", "Recovery codes"),
+    })
+    assert parse.urlsplit(hdrs["Location"])._replace(query="").geturl() == callback
+
+    # Remove TOTP credential via Admin API (simulating lost authenticator), then step up using recovery code #1
+    creds = plain.json(origin + f"/admin/realms/booeluo/users/{mfa_uid}/credentials", headers=admin_headers)
+    for cred in creds:
+        if cred["type"] == "otp":
+            plain.call(origin + f"/admin/realms/booeluo/users/{mfa_uid}/credentials/{cred['id']}",
+                       204, method="DELETE", headers=admin_headers)
+    v_r1 = secrets.token_urlsafe(48)
+    _, html = rec_browser.call(auth + "?" + parse.urlencode({
+        "client_id": "core-browser", "response_type": "code", "scope": "openid",
+        "redirect_uri": callback, "state": secrets.token_urlsafe(32), "nonce": secrets.token_urlsafe(32),
+        "acr_values": "aal2", "code_challenge_method": "S256",
+        "code_challenge": b64(hashlib.sha256(v_r1.encode()).digest()),
+    }))
+    p_r1 = FormParser()
+    p_r1.feed(html.decode())
+    hdrs, _ = rec_browser.call(p_r1.forms["kc-recovery-code-login-form"]["action"], (302, 303),
+                               form={"recoveryCodeInput": recovery_codes[0]})
+    r1_code = parse.parse_qs(parse.urlsplit(hdrs["Location"]).query)["code"][0]
+    r1_tokens = rec_browser.json(token_url, form={
+        "grant_type": "authorization_code", "client_id": "core-browser",
+        "redirect_uri": callback, "code": r1_code, "code_verifier": v_r1,
+    })
+    _, r1_claims = verify_jwt_signature(r1_tokens["id_token"], jwks, stack.directory)
+    assert r1_claims.get("acr") == "aal2"
+
+    # Log out, sign in at aal1, and verify replaying recovery_codes[0] fails while recovery_codes[1] succeeds
+    plain.call(origin + f"/admin/realms/booeluo/users/{mfa_uid}/logout", 204, headers=admin_headers, data={})
+    rec_browser2 = HTTP(origin, tls_context(stack.auth_ca.with_suffix(".crt")), cookies=True)
+    v_r2 = secrets.token_urlsafe(48)
+    _, html = rec_browser2.call(auth + "?" + parse.urlencode({
+        "client_id": "core-browser", "response_type": "code", "scope": "openid",
+        "redirect_uri": callback, "state": secrets.token_urlsafe(32), "nonce": secrets.token_urlsafe(32),
+        "acr_values": "aal2", "code_challenge_method": "S256",
+        "code_challenge": b64(hashlib.sha256(v_r2.encode()).digest()),
+    }))
+    p_r2a = FormParser()
+    p_r2a.feed(html.decode())
+    _, html = rec_browser2.call(p_r2a.forms["kc-form-login"]["action"], 200,
+                                form={"username": "mfa-user", "password": stack.identity_meta["mfa_password"]})
+    p_r2b = FormParser()
+    p_r2b.feed(html.decode())
+    _, replay_rec_html = rec_browser2.call(p_r2b.forms["kc-recovery-code-login-form"]["action"], 200,
+                                           form={"recoveryCodeInput": recovery_codes[0]})
+    p_r2c = FormParser()
+    p_r2c.feed(replay_rec_html.decode())
+    assert "kc-recovery-code-login-form" in p_r2c.forms
+    time.sleep(1.2)
+    hdrs, _ = rec_browser2.call(p_r2c.forms["kc-recovery-code-login-form"]["action"], (302, 303),
+                                form={"recoveryCodeInput": recovery_codes[1]})
+    r2_code = parse.parse_qs(parse.urlsplit(hdrs["Location"]).query)["code"][0]
+    r2_tokens = rec_browser2.json(token_url, form={
+        "grant_type": "authorization_code", "client_id": "core-browser",
+        "redirect_uri": callback, "code": r2_code, "code_verifier": v_r2,
+    })
+    _, r2_claims = verify_jwt_signature(r2_tokens["id_token"], jwks, stack.directory)
+    check(r2_claims.get("acr") == "aal2",
+          "Keycloak recovery codes complete aal2 recovery after lost OTP and reject single-use code replay")
+
     # Authenticated RFC 7662 introspection, RFC 7009 revocation, and RFC 8962 back-channel logout
     api_cb = stack.identity_meta["api_callback"]
     api_secret = stack.identity_meta["api_secret"]
@@ -972,62 +1080,120 @@ def quadlet_systemd_acceptance(directory, keycloak_image):
         "--auth-runtime", str(auth), "--db-runtime", str(db), "--vault-runtime", str(vault),
         "--keycloak-image", keycloak_image,
     )
-    env = os.environ.copy()
-    env.update({
-        "SECURITY_INSTANCE": instance,
-        "SECURITY_VAULT_URL": vault_url,
-        "SECURITY_VAULT_CA": str(vault_ca.with_suffix(".crt")),
-        "SECURITY_VAULT_OPERATOR_CERT": str(directory / "q-operator.crt"),
-        "SECURITY_VAULT_OPERATOR_KEY": str(directory / "q-operator.key"),
-        "SECURITY_UNSEAL_DIR": str(unseal_dir),
-        "SECURITY_GPG_HOME": str(gpg_home),
-        "SECURITY_GPG_PUBLIC_KEY": str(pub),
-        "SECURITY_GPG_FINGERPRINT": fpr,
-        "SECURITY_OIDC_ISSUER": kc_origin + "/realms/booeluo",
-        "SECURITY_OIDC_CA": str(auth_ca.with_suffix(".crt")),
-        "SECURITY_READY_TIMEOUT": "120",
-    })
+    config_file = directory / "security.env"
+    write(config_file, "\n".join([
+        f"SECURITY_INSTANCE={instance}",
+        f"SECURITY_VAULT_URL={vault_url}",
+        f"SECURITY_VAULT_CA={vault_ca.with_suffix('.crt')}",
+        f"SECURITY_VAULT_OPERATOR_CERT={directory / 'q-operator.crt'}",
+        f"SECURITY_VAULT_OPERATOR_KEY={directory / 'q-operator.key'}",
+        f"SECURITY_UNSEAL_DIR={unseal_dir}",
+        f"SECURITY_GPG_HOME={gpg_home}",
+        f"SECURITY_GPG_PUBLIC_KEY={pub}",
+        f"SECURITY_GPG_FINGERPRINT={fpr}",
+        f"SECURITY_OIDC_ISSUER={kc_origin}/realms/booeluo",
+        f"SECURITY_OIDC_CA={auth_ca.with_suffix('.crt')}",
+        "SECURITY_READY_TIMEOUT=120",
+    ]) + "\n")
 
-    def ctl(*args, expect=0):
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith("SECURITY_"):
+            env.pop(key)
+    env["SECURITY_CONFIG"] = str(config_file)
+
+    def ctl(*args, expect=0, custom_env=None):
         proc = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/securityctl.py"), *args],
-                              env=env, capture_output=True, text=True, timeout=180, check=False)
+                              env=custom_env or env, capture_output=True, text=True, timeout=180, check=False)
         if proc.returncode != expect:
             raise AssertionError(f"securityctl {args} exited {proc.returncode}: {proc.stdout}\n{proc.stderr}")
         return proc.stdout
 
+    def make_target(target, expect=0):
+        proc = subprocess.run(["make", "-C", str(ROOT), "--no-print-directory", target],
+                              env=env, capture_output=True, text=True, timeout=180, check=False)
+        if proc.returncode != expect:
+            raise AssertionError(f"make {target} exited {proc.returncode}: {proc.stdout}\n{proc.stderr}")
+        return proc.stdout
+
+    # Verify SECURITY_CONFIG rejects shell injection, unknown keys, unsafe modes, and symlinks
+    for bad_name, bad_body, bad_mode in (
+        ("bad-shell.env", "SECURITY_INSTANCE=$(id)\n", 0o600),
+        ("bad-key.env", "UNSUPPORTED_KEY=value\n", 0o600),
+        ("bad-mode.env", f"SECURITY_INSTANCE={instance}\n", 0o666),
+    ):
+        bad_path = directory / bad_name
+        bad_path.write_text(bad_body, encoding="utf-8")
+        bad_path.chmod(bad_mode)
+        ctl("status", expect=1, custom_env=env | {"SECURITY_CONFIG": str(bad_path)})
+    bad_link = directory / "bad-link.env"
+    bad_link.symlink_to(config_file)
+    ctl("status", expect=1, custom_env=env | {"SECURITY_CONFIG": str(bad_link)})
+
+    # Verify foreign Quadlet destination protection
+    foreign_instance = "security-foreign-" + secrets.token_hex(3)
+    unit_root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "containers/systemd"
+    unit_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    foreign_dest = unit_root / foreign_instance
+    foreign_dest.mkdir(mode=0o700)
+    try:
+        ctl("install-quadlets", "--instance", foreign_instance, "--from", str(rendered), expect=1)
+    finally:
+        foreign_dest.rmdir()
+    check(True, "SECURITY_CONFIG validation and foreign Quadlet destination protection fail closed")
+
     try:
         ctl("install-quadlets", "--from", str(rendered))
-        ctl("up")
-        # Repeated up is idempotent and preserves cluster identity
-        ctl("up")
-        status_out = ctl("status")
+        make_target("up")
+        # Repeated make up is idempotent and preserves cluster identity
+        make_target("up")
+        status_out = make_target("status")
         check("OpenBao:" in status_out and "Keycloak:" in status_out and "Aggregate: ready" in status_out,
-              "Isolated Quadlet installation starts cleanly and reports component and aggregate readiness")
-        logs_out = ctl("logs")
-        check(bool(logs_out.strip()), "Lifecycle logs command returns journalctl output for isolated instance")
+              "Isolated Quadlet installation starts cleanly via make up/status and reports component and aggregate readiness")
+        logs_out = make_target("logs")
+        check(bool(logs_out.strip()), "make logs returns journalctl output for isolated instance")
+
+        # Verify actual systemd-launched Quadlet containers enforce mandatory runtime hardening
+        for component, shell in (("openbao", "/bin/sh"), ("db", "/bin/sh"), ("keycloak", "/bin/bash")):
+            cname = f"systemd-{instance}-{component}"
+            inspected = json.loads(podman("inspect", cname))[0]
+            hc = inspected["HostConfig"]
+            assert hc["ReadonlyRootfs"] and not hc["Privileged"] and hc["Memory"] > 0
+            assert hc["PidsLimit"] > 0 and hc["CpuQuota"] > 0
+            assert all(binding["HostIp"] == "127.0.0.1"
+                       for bindings in (hc["PortBindings"] or {}).values() for binding in bindings)
+            if component == "db":
+                assert not hc["PortBindings"]
+            assert all(not mount["Source"].endswith(".sock") and not mount["Destination"].endswith(".sock")
+                       for mount in inspected["Mounts"])
+            proc_status = podman("exec", cname, shell, "-c", "cat /proc/1/status")
+            fields = dict(line.split(":", 1) for line in proc_status.splitlines() if ":" in line)
+            assert (fields["Uid"].split()[0] != "0" and int(fields["CapEff"], 16) == 0
+                    and fields["NoNewPrivs"].strip() == "1" and fields["Seccomp"].strip() == "2")
+        check(True, "Systemd-launched Quadlet containers enforce read-only root, no-caps, NNP, seccomp, limits, and loopback bindings")
 
         cluster_before = json.loads((unseal_dir / "instance.json").read_text())["cluster_id"]
-        ctl("down")
-        ctl("up")
-        ctl("restart")
+        make_target("down")
+        make_target("up")
+        make_target("restart")
         cluster_after = json.loads((unseal_dir / "instance.json").read_text())["cluster_id"]
         check(cluster_before == cluster_after,
-              "Repeated Quadlet down/up/restart cycles preserve persistent OpenBao Raft cluster identity")
+              "Repeated make down/up/restart cycles preserve persistent OpenBao Raft cluster identity")
 
         # Independent component outage and recovery under systemd --user
         command("systemctl", "--user", "stop", f"{instance}-openbao.service")
-        degraded = ctl("status", expect=1)
+        degraded = make_target("status", expect=2)
         check("OpenBao: unit=inactive" in degraded and "Keycloak: unit=active" in degraded
               and "Aggregate: degraded" in degraded,
               "OpenBao outage leaves Keycloak running and status reports component-level degradation")
         command("systemctl", "--user", "start", f"{instance}-openbao.service")
-        ctl("unseal")
-        recovered = ctl("status")
+        make_target("unseal")
+        recovered = make_target("status")
         check("Aggregate: ready" in recovered,
-              "OpenBao recovers independently via scripted unseal without restarting Keycloak")
+              "OpenBao recovers independently via make unseal without restarting Keycloak")
 
         command("systemctl", "--user", "stop", f"{instance}-keycloak.service")
-        degraded_kc = ctl("status", expect=1)
+        degraded_kc = make_target("status", expect=2)
         check("OpenBao: unit=active" in degraded_kc and "sealed=False" in degraded_kc
               and "Keycloak: unit=inactive" in degraded_kc,
               "Keycloak outage leaves OpenBao running and unsealed")
@@ -1151,6 +1317,68 @@ def lifecycle_acceptance(stack, keycloak_image=None):
             check("unsealed and instance verified" in output and
                   clients["operator"].json("/v1/sys/health")["cluster_id"] == state["cluster_id"],
                   "Lifecycle CLI unseals after cold gpg-agent kill and preserves cluster identity")
+
+            # Encrypted OpenBao Raft snapshot backup (operator cert, no root) and verified restore to fresh instance
+            backup_sentinel = "raft-backup-" + secrets.token_hex(12)
+            op_tok = clients["operator"].json("/v1/auth/cert/login",
+                                              data={"name": "security-operator"})["auth"]["client_token"]
+            clients["operator"].json("/v1/kv/data/provider-example",
+                                     data={"data": {"credential": backup_sentinel}}, token=op_tok)
+            _, snap_bytes = clients["operator"].call("/v1/sys/storage/raft/snapshot", 200, token=op_tok)
+            clients["operator"].json("/v1/auth/token/revoke-self", 204, data={}, token=op_tok)
+            assert len(snap_bytes) > 100
+            enc_snap = subprocess.run(
+                [*gpg, "--trust-model", "always", "--recipient", fingerprint, "--encrypt"],
+                input=snap_bytes, capture_output=True, timeout=30, check=True,
+            ).stdout
+            snap_file = stack.directory / "raft-snapshot.gpg"
+            snap_file.write_bytes(enc_snap)
+            snap_file.chmod(0o600)
+            assert backup_sentinel.encode() not in enc_snap
+
+            restored_name, restored_clients, restored_url, restored_ca = stack.vault(
+                "restored", reuse_ca=stack.directory / "vault-transport"
+            )
+            restored_ca.chmod(0o600)
+            restored_op_cert = stack.directory / "restored/operator.crt"
+            restored_op_cert.chmod(0o600)
+            wait(lambda: restored_clients["operator"].json("/v1/sys/health", 501))
+            tmp_init = restored_clients["operator"].json("/v1/sys/init",
+                                                         data={"secret_shares": 1, "secret_threshold": 1})
+            restored_clients["operator"].json("/v1/sys/unseal", data={"key": tmp_init["keys_base64"][0]})
+            wait(lambda: restored_clients["operator"].json("/v1/sys/health"))
+            clear_snap = subprocess.run(
+                [*gpg, "--pinentry-mode", "error", "--decrypt"],
+                input=snap_file.read_bytes(), capture_output=True, timeout=30, check=True,
+            ).stdout
+            restore_req = request.Request(
+                restored_url + "/v1/sys/storage/raft/snapshot-force",
+                data=clear_snap,
+                headers={"X-Vault-Token": tmp_init["root_token"], "Content-Type": "application/octet-stream"},
+                method="POST",
+            )
+            try:
+                with restored_clients["operator"].http.open(restore_req, timeout=30) as resp:
+                    assert resp.status == 204
+            except error.HTTPError as exc:
+                raise AssertionError(
+                    f"snapshot-force failed HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')}"
+                ) from exc
+            stack.stop(restored_name)
+            podman("start", restored_name)
+            orig_op_on_restored = HTTP(restored_url, tls_context(restored_ca, stack.directory / "operator"))
+            wait(lambda: orig_op_on_restored.json("/v1/sys/health", 503))
+            with patch.dict(os.environ, {"SECURITY_VAULT_URL": restored_url,
+                                         "SECURITY_VAULT_CA": str(restored_ca)}):
+                securityctl.unseal(securityctl.Vault(), securityctl.GPG(), json.loads(original))
+            wait(lambda: orig_op_on_restored.json("/v1/sys/health"))
+            restored_health = orig_op_on_restored.json("/v1/sys/health")
+            restored_op_tok = orig_op_on_restored.json("/v1/auth/cert/login",
+                                                       data={"name": "security-operator"})["auth"]["client_token"]
+            meta = orig_op_on_restored.json("/v1/kv/metadata/provider-example", token=restored_op_tok)["data"]
+            orig_op_on_restored.json("/v1/sys/mounts", 403, token=tmp_init["root_token"])
+            check(restored_health["cluster_id"] == state["cluster_id"] and meta["current_version"] == 1,
+                  "Encrypted OpenBao Raft snapshot restores cluster identity, operator auth, and KV metadata onto a fresh instance")
 
             _, empty_clients, empty_url, empty_ca = stack.vault("replacement")
             empty_ca.chmod(0o600)

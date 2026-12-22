@@ -18,7 +18,7 @@ import time
 from urllib import parse
 
 from acceptance import (
-    HTTP, Stack, b64, check, command, create_ca, decode_b64, leaf, podman, port, tls_context, wait, write,
+    HTTP, Stack, b64, check, command, create_ca, decode_b64, leaf, podman, port, tls_context, totp_code, wait, write,
 )
 
 CORE_REVISION = "f73a7716c9021d024eee17ece14d021d39dcf2ab"
@@ -35,13 +35,25 @@ class Form(HTMLParser):
         super().__init__()
         self.csrf = None
         self.action = None
+        self.forms = {}
+        self.current = None
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         if tag == "input" and attrs.get("name") == "authenticity_token":
             self.csrf = attrs["value"]
-        if tag == "form" and attrs.get("id") == "kc-form-login":
-            self.action = attrs["action"]
+        if tag == "form":
+            fid = attrs.get("id") or "default"
+            self.current = {"action": attrs.get("action"), "inputs": {}}
+            self.forms[fid] = self.current
+            if fid == "kc-form-login":
+                self.action = attrs.get("action")
+        elif tag == "input" and self.current is not None and attrs.get("name"):
+            self.current["inputs"][attrs["name"]] = attrs.get("value", "")
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.current = None
 
 
 def jwt_parts(token):
@@ -291,7 +303,7 @@ def exercise(stack, source):
     check(capabilities["authentication_configured"] and capabilities["service_delegation"],
           "Core reports authentication and execution delegation configured")
 
-    def browser_login(client_http, username, password, client_id, redirect_uri, scope):
+    def browser_login(client_http, username, password, client_id, redirect_uri, scope, *, acr_values=None, otp_secret=None, otp_offset=0):
         verifier = secrets.token_urlsafe(48)
         query_params = {
             "client_id": client_id, "redirect_uri": redirect_uri, "scope": scope,
@@ -299,12 +311,39 @@ def exercise(stack, source):
             "code_challenge_method": "S256",
             "code_challenge": b64(hashlib.sha256(verifier.encode()).digest()),
         }
+        if acr_values:
+            query_params["acr_values"] = acr_values
         headers, html = client_http.call(oidc + "/auth?" + parse.urlencode(query_params), (200, 302))
-        if "Location" not in headers:
+        enrolled_secret = otp_secret
+        for _ in range(4):
+            if "Location" in headers:
+                loc = parse.urlsplit(headers["Location"])
+                if loc._replace(query="").geturl() == redirect_uri:
+                    break
+                headers, html = client_http.call(headers["Location"], (200, 302, 303))
+                continue
             form = Form()
             form.feed(html.decode())
-            assert form.action
-            headers, _ = client_http.call(form.action, (302, 303), form={"username": username, "password": password})
+            if "kc-form-login" in form.forms:
+                headers, html = client_http.call(form.forms["kc-form-login"]["action"], (200, 302, 303),
+                                                 form={"username": username, "password": password})
+            elif "kc-totp-settings-form" in form.forms:
+                tf = form.forms["kc-totp-settings-form"]
+                enrolled_secret = tf["inputs"]["totpSecret"]
+                submit = {"totp": totp_code(enrolled_secret), "totpSecret": enrolled_secret,
+                          "userLabel": "core-e2e-totp"}
+                if "mode" in tf["inputs"]:
+                    submit["mode"] = tf["inputs"]["mode"]
+                headers, html = client_http.call(tf["action"], (200, 302, 303), form=submit)
+            elif "kc-otp-login-form" in form.forms:
+                of = form.forms["kc-otp-login-form"]
+                assert enrolled_secret is not None
+                headers, html = client_http.call(
+                    of["action"], (200, 302, 303),
+                    form=dict(of["inputs"]) | {"otp": totp_code(enrolled_secret, time.time() + otp_offset)},
+                )
+            else:
+                raise AssertionError(f"unexpected Keycloak form(s): {list(form.forms)}")
         target = parse.urlsplit(headers["Location"])
         assert target._replace(query="").geturl() == redirect_uri
         code = parse.parse_qs(target.query)["code"][0]
@@ -314,7 +353,8 @@ def exercise(stack, source):
         }
         if client_id == "core-api-client":
             form["client_secret"] = idp["api_secret"]
-        return client_http.json(oidc + "/token", form=form)
+        tokens = client_http.json(oidc + "/token", form=form)
+        return tokens, enrolled_secret
 
     def authorize_core():
         _, html = core.call("/user/login")
@@ -384,8 +424,8 @@ def exercise(stack, source):
     revision_id = seeded["revision_id"]
 
     # 2. Browser tokens strictly separated from Core API and execution endpoints
-    browser_tokens = browser_login(idp["browser"], "fixture-user", idp["password"],
-                                   "core-browser", browser_callback, "openid")
+    browser_tokens, _ = browser_login(idp["browser"], "fixture-user", idp["password"],
+                                      "core-browser", browser_callback, "openid")
     bh, bc, _ = jwt_parts(browser_tokens["access_token"])
     check(bh.get("typ") == "JWT" and "client_id" not in bc,
           "Browser access token remains non-RFC9068 and isolated from API profile")
@@ -395,8 +435,8 @@ def exercise(stack, source):
     check(True, "Core rejects browser access and ID tokens on API and execution endpoints")
 
     # 3. Real Keycloak RFC 9068 API tokens accepted by Core with exact scope separation
-    read_tokens = browser_login(idp["browser"], "fixture-user", idp["password"],
-                                "core-api-client", api_callback, "openid core.registry.read")
+    read_tokens, _ = browser_login(idp["browser"], "fixture-user", idp["password"],
+                                   "core-api-client", api_callback, "openid core.registry.read")
     rh, rc, _ = jwt_parts(read_tokens["access_token"])
     print(f"OBSERVED core-api-client header={rh} aud={rc.get('aud')!r} client_id={rc.get('client_id')!r} scope={rc.get('scope')!r} ttl={rc.get('exp', 0) - rc.get('iat', 0)}", flush=True)
     aud_values = [rc.get("aud")] if isinstance(rc.get("aud"), str) else list(rc.get("aud") or [])
@@ -415,8 +455,8 @@ def exercise(stack, source):
     core.call("/core/v1/execution-snapshot", 401,
               headers={"Authorization": f"Bearer {read_tokens['access_token']}"}, data={})
 
-    use_tokens = browser_login(idp["browser"], "fixture-user", idp["password"],
-                               "core-api-client", api_callback, "openid core.registry.use")
+    use_tokens, _ = browser_login(idp["browser"], "fixture-user", idp["password"],
+                                  "core-api-client", api_callback, "openid core.registry.use")
     resolved = core.json(f"/core/v1/resources/{strategy_id}/resolution",
                          headers={"Authorization": f"Bearer {use_tokens['access_token']}"})
     ordinary_snapshot = core.json(f"/core/v1/resources/{strategy_id}/snapshot",
@@ -431,22 +471,65 @@ def exercise(stack, source):
         "Core enforces strict scope separation between core.registry.read, core.registry.use, and execution",
     )
 
-    # 4. Execution delegation negative security tests (unauthorized workload, wrong token, claim injection)
-    delegate_tokens = browser_login(idp["browser"], "fixture-user", idp["password"],
-                                    "core-api-client", api_callback, "openid core.execution.delegate")
-    delegate_token = delegate_tokens["access_token"]
+    # 4. Execution delegation requires aal2 assurance by default; reject aal1, client_credentials, and generic token-exchange
+    admin_tok = idp["plain_http"].json(
+        idp["origin"] + "/realms/master/protocol/openid-connect/token",
+        form={"client_id": "admin-cli", "grant_type": "password",
+              "username": "fixture-admin", "password": idp["admin_password"]},
+    )["access_token"]
+    admin_headers = {"Authorization": f"Bearer {admin_tok}"}
+
+    aal1_delegate_tokens, _ = browser_login(idp["browser"], "fixture-user", idp["password"],
+                                            "core-api-client", api_callback, "openid core.execution.delegate")
+    aal1_delegate = aal1_delegate_tokens["access_token"]
+    assert jwt_parts(aal1_delegate)[1].get("acr") == "aal1"
     core.call("/core/v1/execution-snapshot", 401,
-              headers={"Authorization": f"Bearer {delegate_token}"}, data={})
+              headers={"Authorization": f"Bearer {aal1_delegate}"}, data={})
 
     base_delegation = {
         "grant_type": EXECUTION_GRANT_TYPE,
         "client_id": "core-backend-execution",
-        "subject_token": delegate_token,
+        "subject_token": aal1_delegate,
         "subject_token_type": ACCESS_TOKEN_TYPE,
         "core_resource_id": str(strategy_id),
         "core_revision_id": str(revision_id),
         "core_job_id": "job:e2e-001",
     }
+    # Password-only (aal1) delegation is denied by default (booeluo.execution.required.acr=aal2)
+    low_acr_err = idp["backend_mtls"].json(oidc + "/token", 400, form=base_delegation)
+    assert low_acr_err.get("error") == "insufficient_user_authentication"
+    # Generic client_credentials and RFC 8693 token-exchange are disabled on core-backend-execution
+    cc_err = idp["backend_mtls"].json(oidc + "/token", (400, 401, 403), form={
+        "grant_type": "client_credentials", "client_id": "core-backend-execution",
+    })
+    assert "access_token" not in cc_err
+    te_err = idp["backend_mtls"].json(oidc + "/token", (400, 401, 403), form={
+        "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+        "client_id": "core-backend-execution",
+        "subject_token": aal1_delegate,
+        "subject_token_type": ACCESS_TOKEN_TYPE,
+        "audience": "core-execution",
+    })
+    assert "access_token" not in te_err
+    check(True, "Execution client denies password-only aal1 delegation, client_credentials, and generic token-exchange")
+
+    # Enroll TOTP and step up fixture-user to aal2 for verified high-assurance delegation
+    for uid in (FIXTURE_SUBJECT, OTHER_SUBJECT):
+        u = idp["plain_http"].json(idp["origin"] + f"/admin/realms/booeluo/users/{uid}", headers=admin_headers)
+        u["requiredActions"] = ["CONFIGURE_TOTP"]
+        idp["plain_http"].call(idp["origin"] + f"/admin/realms/booeluo/users/{uid}",
+                               204, method="PUT", headers=admin_headers, data=u)
+    idp["plain_http"].call(idp["origin"] + f"/admin/realms/booeluo/users/{FIXTURE_SUBJECT}/logout",
+                           204, headers=admin_headers, data={})
+    _, fixture_totp = browser_login(idp["browser"], "fixture-user", idp["password"],
+                                    "core-api-client", api_callback, "openid core.registry.read")
+    delegate_tokens, _ = browser_login(idp["browser"], "fixture-user", idp["password"],
+                                       "core-api-client", api_callback, "openid core.execution.delegate",
+                                       acr_values="aal2", otp_secret=fixture_totp, otp_offset=30)
+    delegate_token = delegate_tokens["access_token"]
+    assert jwt_parts(delegate_token)[1].get("acr") == "aal2"
+    base_delegation["subject_token"] = delegate_token
+
     # No workload mTLS cert -> rejected
     idp["plain_http"].json(oidc + "/token", (400, 401), form=base_delegation)
     # Wrong workload mTLS cert (frontend SAN instead of backend SAN) -> rejected
@@ -479,10 +562,24 @@ def exercise(stack, source):
         and gc.get("core_resource_id") == strategy_id and gc.get("core_revision_id") == revision_id
         and gc.get("core_job_id") == "job:e2e-001"
         and gc.get("act") == {"sub": BACKEND_SPIFFE_URI}
+        and gc.get("acr") == "aal2"
         and 1 <= gc["exp"] - gc["iat"] <= 60
         and "refresh_token" not in grant_resp,
-        "Real mTLS Backend workload obtains <=60s job-bound RFC 9068 execution grant from Keycloak",
+        "Real mTLS Backend workload obtains <=60s aal2 job-bound RFC 9068 execution grant from Keycloak",
     )
+    # Verify Keycloak recorded the execution delegation audit event without leaking token bytes
+    events = idp["plain_http"].json(
+        idp["origin"] + "/admin/realms/booeluo/events?type=TOKEN_EXCHANGE&max=20", headers=admin_headers
+    )
+    matching_events = [
+        ev for ev in events
+        if ev.get("details", {}).get("core_job_id") == "job:e2e-001"
+        and ev.get("details", {}).get("core_resource_id") == str(strategy_id)
+        and ev.get("details", {}).get("core_revision_id") == str(revision_id)
+        and ev.get("details", {}).get("workload_identity") == BACKEND_SPIFFE_URI
+    ]
+    check(bool(matching_events) and grant_token not in json.dumps(events) and delegate_token not in json.dumps(events),
+          "Keycloak audits execution delegation job context and workload identity without logging tokens")
     # Prevent execution grant chaining / re-exchange
     idp["backend_mtls"].json(oidc + "/token", 400, form=base_delegation | {"subject_token": grant_token})
     # Execution grant cannot be used on regular Core API endpoints (audience confusion)
@@ -530,8 +627,12 @@ def exercise(stack, source):
           "Core atomic redemption allows exactly one of six concurrent redemptions and rejects five replays")
 
     # Resource permission denial (other-user 1702 has no access to user 1701's strategy) + wrong revision
-    other_delegate = browser_login(idp["other_browser"], "other-user", idp["other_password"],
-                                   "core-api-client", api_callback, "openid core.execution.delegate")["access_token"]
+    _, other_totp = browser_login(idp["other_browser"], "other-user", idp["other_password"],
+                                  "core-api-client", api_callback, "openid core.registry.read")
+    other_delegate_tokens, _ = browser_login(idp["other_browser"], "other-user", idp["other_password"],
+                                             "core-api-client", api_callback, "openid core.execution.delegate",
+                                             acr_values="aal2", otp_secret=other_totp, otp_offset=30)
+    other_delegate = other_delegate_tokens["access_token"]
     other_grant = idp["backend_mtls"].json(
         oidc + "/token", form=base_delegation | {"subject_token": other_delegate, "core_job_id": "job:e2e-denied"}
     )["access_token"]
@@ -568,13 +669,7 @@ def exercise(stack, source):
         core.call("/core/v1/resources", 401, headers={"Authorization": f"Bearer {forged}"})
     check(True, "Core rejects tampered, unknown-key, expired, wrong-issuer, and wrong-typ tokens")
 
-    # 7. Real Keycloak Signing-Key Rotation + Core JWKS refresh
-    admin_tok = idp["plain_http"].json(
-        idp["origin"] + "/realms/master/protocol/openid-connect/token",
-        form={"client_id": "admin-cli", "grant_type": "password",
-              "username": "fixture-admin", "password": idp["admin_password"]},
-    )["access_token"]
-    admin_headers = {"Authorization": f"Bearer {admin_tok}"}
+    # 7. Real Keycloak Signing-Key Rotation + Core JWKS refresh (verify RSA key size 2048..4096)
     old_kid = rh["kid"]
     old_keys_meta = idp["plain_http"].json(idp["origin"] + "/admin/realms/booeluo/keys", headers=admin_headers)
     old_component_id = next(k["providerId"] for k in old_keys_meta["keys"] if k["kid"] == old_kid)
@@ -598,11 +693,18 @@ def exercise(stack, source):
         },
     )
     jwks_after = idp["plain_http"].json(oidc + "/certs")
-    kids_after = {k["kid"] for k in jwks_after["keys"] if k.get("use") == "sig" and k.get("alg") == "RS256"}
-    rotated_read = browser_login(idp["browser"], "fixture-user", idp["password"],
-                                 "core-api-client", api_callback, "openid core.registry.read")["access_token"]
-    rotated_delegate = browser_login(idp["browser"], "fixture-user", idp["password"],
-                                     "core-api-client", api_callback, "openid core.execution.delegate")["access_token"]
+    rs256_jwks = [k for k in jwks_after["keys"] if k.get("use") == "sig" and k.get("alg") == "RS256"]
+    for jwk in rs256_jwks:
+        modulus_bits = int.from_bytes(decode_b64(jwk["n"]), "big").bit_length()
+        assert 2048 <= modulus_bits <= 4096
+    kids_after = {k["kid"] for k in rs256_jwks}
+    rotated_read_tokens, _ = browser_login(idp["browser"], "fixture-user", idp["password"],
+                                           "core-api-client", api_callback, "openid core.registry.read")
+    rotated_read = rotated_read_tokens["access_token"]
+    rotated_delegate_tokens, _ = browser_login(idp["browser"], "fixture-user", idp["password"],
+                                               "core-api-client", api_callback, "openid core.execution.delegate",
+                                               acr_values="aal2", otp_secret=fixture_totp, otp_offset=30)
+    rotated_delegate = rotated_delegate_tokens["access_token"]
     new_kid = jwt_parts(rotated_read)[0]["kid"]
     rotated_grant = idp["backend_mtls"].json(
         oidc + "/token", form=base_delegation | {"subject_token": rotated_delegate, "core_job_id": "job:e2e-rotated"}

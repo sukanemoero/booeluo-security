@@ -7,6 +7,9 @@ path "sys/mounts" {
 path "sys/audit" {
   capabilities = ["read", "sudo"]
 }
+path "sys/storage/raft/snapshot" {
+  capabilities = ["read"]
+}
 path "auth/token/lookup-self" {
   capabilities = ["read"]
 }

@@ -439,7 +439,7 @@
         "booeluo.execution.required.subject.scope": "core.execution.delegate",
         "booeluo.execution.max.lifespan": "60",
         "booeluo.execution.required.mtls.san": "spiffe://security.example.internal/workload/backend",
-        "booeluo.execution.required.acr": ""
+        "booeluo.execution.required.acr": "aal2"
       }
     }
   ]

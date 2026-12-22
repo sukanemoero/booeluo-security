@@ -16,6 +16,7 @@ Volume=@VAULT_RUNTIME@:/run/security:ro,Z
 Volume=@VAULT_STORAGE_MOUNT@
 ReadOnly=true
 ReadOnlyTmpfs=false
+Tmpfs=/tmp:rw,nosuid,nodev,noexec,mode=1777,size=64m
 DropCapability=ALL
 NoNewPrivileges=true
 PodmanArgs=--pids-limit=96 --memory=384m --cpus=1 --memory-swap=384m --ulimit=core=0:0
