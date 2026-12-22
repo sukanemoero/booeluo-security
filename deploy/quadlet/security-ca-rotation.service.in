@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh local Security certificates
+After=security-step-ca.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env python3 -B @REPO@/scripts/pki.py renew --config @CA_ROTATION@
+TimeoutStartSec=120

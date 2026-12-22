@@ -70,3 +70,27 @@ the exact job and revision claims. Consequently real grant expiry/replay,
 resource-denial and concurrent redemption remain unverified across services.
 See [contracts](contracts.md#api-and-execution-delegation) for the required
 contract and reconciliation behavior.
+
+## Certificate providers
+
+Run with Rootless Podman, an existing writable tmpfs and the image IDs built
+by the [PKI instructions](pki.md):
+
+```sh
+python3 -B tests/pki_acceptance.py --tmpdir /tmp/opencode \
+  --ca-image "$(cat "$CA_IID_FILE")" --keycloak-image "$(cat "$KEYCLOAK_IID_FILE")"
+```
+
+| Result | Gate |
+| --- | --- |
+| PASS (14 checks) | Idempotent CA initialization; hardened non-root CA without the offline root key; short-lived client and server issue; no enrollment with the wrong credential; failed renewal keeps the prior generation; restart preserves root and allows client rekey; server private key rotation; live OpenBao rejects missing certs, wrong issuer, wrong EKU, cross-role and cross-secret access; new leaf login, short token expiry, renewal and revocation; external-file missing/expired/mismatched/wrong SAN rejection; external-only OpenBao fresh TLS handshake after SIGHUP; generated units validate in all three modes, including CA-only bootstrap. |
+| PASS (33 + 4 checks) | Existing Security and real pinned Core acceptance rerun successfully on the same host. |
+| PASS (smoke) | The image published under the SPIFFE Helper 0.12.4 tag ran as the mapped non-root UID with network disabled and no capabilities; external-spiffe Quadlet mounts the Agent socket directory and private output. The pinned image reports `0.11.0-dev-unk`; the release/build metadata mismatch remains unqualified. |
+| BLOCKED | Live SPIRE Agent/Server attestation and SVID renewal: no qualified external Agent or attestation configuration for the rootless deployment. Synthetic URI SANs passed OpenBao checks; they are not evidence of SPIRE interoperability. |
+| NOT TESTED | Enforcing SELinux, cross-user Agent namespaces, persisted CA recovery on a different host, CA trust replacement across live workloads, and full controller integration. |
+
+The Smallstep base digest is in [step-ca.image](../deploy/pki/step-ca.image).
+The hardened local image was
+`sha256:60b7595d83eb1a4b0de0411872834351768ea76e0f7b901be36a24cfbebd9001`.
+The SPIFFE Helper pin is in [spiffe-helper.image](../deploy/pki/spiffe-helper.image).
+The fixtures were removed; the Core preview was left untouched.

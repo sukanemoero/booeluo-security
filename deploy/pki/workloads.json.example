@@ -1,0 +1,18 @@
+{
+  "workloads": [
+    {
+      "name": "backend",
+      "uri_san": "spiffe://security.example.internal/workload/backend",
+      "ca_file": "/path/to/backend-trust-bundle.pem",
+      "token_ttl": 900,
+      "token_max_ttl": 1800
+    },
+    {
+      "name": "frontend",
+      "uri_san": "spiffe://security.example.internal/workload/frontend",
+      "ca_file": "/path/to/frontend-trust-bundle.pem",
+      "token_ttl": 900,
+      "token_max_ttl": 1800
+    }
+  ]
+}

@@ -2,6 +2,9 @@
 
 ## Prepare Quadlets
 
+For standalone issuance, managed external certificates or SPIFFE, follow the
+[certificate provider setup](pki.md) before rendering these units.
+
 Use a local unprivileged Linux account with a systemd user manager, a supported
 rootless Podman/Netavark installation, seccomp and a qualified LSM. These units
 bind only `127.0.0.1:18200` (OpenBao mTLS) and `127.0.0.1:18443` (Keycloak
@@ -88,7 +91,9 @@ Bootstrap uses the initial root token only to enable KV v2, PKI and certificate
 auth and install the operator and example Backend policies. The operator
 certificate login and its read access are verified before root is revoked.
 For the operator login command, see [First login](first-login.md#openbao-sign-in-with-your-operator-certificate).
-No production CA, Backend cert role or provider credential is auto-created.
+With `SECURITY_VAULT_WORKLOADS`, first bootstrap also creates the configured
+certificate roles. It does not issue their certificates or create provider
+credentials. See [workload login](pki.md#give-the-workload-access-to-openbao).
 A reviewed, separately authorized operator ceremony must establish issuers
 and per-workload roles before granting real workloads access. The default audit
 device writes to the protected Raft volume; arrange capacity monitoring,

@@ -34,6 +34,7 @@ run individual gates with `--only vault`, `--only identity`, or
 `--only lifecycle`. See the [Core test instructions](docs/acceptance.md#core)
 for the additional interoperability checks.
 
+- [Certificate providers and workload login](docs/pki.md)
 - [First login: Keycloak and OpenBao](docs/first-login.md)
 - [Lifecycle setup and recovery](docs/operations.md)
 - [Component choices and integration contracts](docs/contracts.md)

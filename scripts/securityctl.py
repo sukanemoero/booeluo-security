@@ -24,7 +24,7 @@ UNITS = ("security-openbao.service", "security-keycloak.service", "security-db.s
 HEALTH = "/v1/sys/health"
 
 
-class Failure(Exception):
+class Failure(RuntimeError):
     pass
 
 
@@ -211,16 +211,32 @@ class Vault:
     def health(self):
         return self.api(HEALTH, expected=(200, 501, 503))
 
-    def configure_operator(self, root):
+    def configure_operator(self, root, workloads=()):
         self.api("/v1/sys/auth/cert", {"type": "cert"}, root, (204,))
         self.api("/v1/sys/mounts/kv", {"type": "kv", "options": {"version": "2"}}, root, (204,))
         self.api("/v1/sys/mounts/pki", {"type": "pki"}, root, (204,))
         self.api("/v1/sys/policies/acl/backend-example", {
             "policy": (ROOT / "deploy/openbao/policies/backend-example.hcl").read_text(),
         }, root, (204,))
-        self.api("/v1/sys/policies/acl/security-operator", {
-            "policy": (ROOT / "deploy/openbao/policies/operator.hcl").read_text(),
-        }, root, (204,))
+        for workload, certificate in workloads:
+            name = workload["name"]
+            self.api(f"/v1/sys/policies/acl/workload-{name}", {
+                "policy": f'path "kv/data/{name}" {{ capabilities = ["read"] }}\n'
+                          'path "auth/token/renew-self" { capabilities = ["update"] }\n'
+                          'path "auth/token/revoke-self" { capabilities = ["update"] }',
+            }, root, (204,))
+            self.api(f"/v1/auth/cert/certs/{name}", {
+                "certificate": certificate, "allowed_uri_sans": [workload["uri_san"]],
+                "token_policies": [f"workload-{name}"], "token_no_default_policy": True,
+                "token_ttl": workload["token_ttl"], "token_max_ttl": workload["token_max_ttl"],
+                "token_explicit_max_ttl": workload["token_max_ttl"],
+            }, root, (204,))
+        operator_policy = (ROOT / "deploy/openbao/policies/operator.hcl").read_text()
+        for workload, _ in workloads:
+            name = workload["name"]
+            operator_policy += f'\npath "kv/data/{name}" {{ capabilities = ["create", "update"] }}\n'
+            operator_policy += f'path "kv/metadata/{name}" {{ capabilities = ["read"] }}\n'
+        self.api("/v1/sys/policies/acl/security-operator", {"policy": operator_policy}, root, (204,))
         self.api("/v1/auth/cert/certs/security-operator", {
             "certificate": self.cert.read_text(), "token_policies": ["security-operator"],
             "token_no_default_policy": True, "token_ttl": "5m", "token_max_ttl": "10m",
@@ -255,7 +271,48 @@ def share_digest(shares):
     return hashlib.sha256(json.dumps(shares, separators=(",", ":")).encode()).hexdigest()
 
 
+def configured_workloads():
+    path = os.getenv("SECURITY_VAULT_WORKLOADS")
+    if not path:
+        return []
+    document = json.loads(protected_path(path).read_text())
+    if not isinstance(document, dict) or set(document) != {"workloads"}:
+        raise Failure("invalid workload configuration")
+    records = document["workloads"]
+    if not isinstance(records, list) or len(records) > 32:
+        raise Failure("configure at most 32 workload roles")
+    workloads = []
+    names = {"security-operator", "backend-example"}
+    identities = set()
+    for item in records:
+        if not isinstance(item, dict) or not {"name", "uri_san", "ca_file"} <= set(item) <= {
+                "name", "uri_san", "ca_file", "token_ttl", "token_max_ttl"}:
+            raise Failure("invalid workload record")
+        name, identity = item["name"], item["uri_san"]
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", name) or name in names:
+            raise Failure("invalid or duplicate workload role")
+        if (not isinstance(identity, str) or identity in identities or not re.fullmatch(
+                r"spiffe://[a-z0-9][a-z0-9.-]*/[A-Za-z0-9._~/-]+", identity)):
+            raise Failure("workload role requires a unique, exact URI SAN")
+        ttl, maximum = item.get("token_ttl", 900), item.get("token_max_ttl", 1800)
+        if type(ttl) is not int or type(maximum) is not int or not 1 <= ttl <= maximum <= 3600:
+            raise Failure("workload token TTL must be bounded to at most one hour")
+        ca = protected_path(item["ca_file"])
+        pem = ca.read_text()
+        if "PRIVATE KEY" in pem or "-----BEGIN CERTIFICATE-----" not in pem:
+            raise Failure("workload trust file must contain certificates only")
+        run("openssl", "x509", "-in", str(ca), "-noout", "-checkend", "0")
+        constraints = run("openssl", "x509", "-in", str(ca), "-noout", "-ext", "basicConstraints")
+        if b"CA:TRUE" not in constraints:
+            raise Failure("workload trust file must start with a CA certificate")
+        names.add(name)
+        identities.add(identity)
+        workloads.append((item | {"token_ttl": ttl, "token_max_ttl": maximum}, pem))
+    return workloads
+
+
 def ensure_vault(directory, vault, bootstrap):
+    workloads = configured_workloads()
     state = read_record(directory, "instance.json")
     progress = read_record(directory, "bootstrap-pending.json")
     shares = read_record(directory, "shares.json")
@@ -270,6 +327,8 @@ def ensure_vault(directory, vault, bootstrap):
     if health["initialized"]:
         if not isinstance(state, dict) or state.get("bootstrap_complete") is not True or shares is None:
             raise Failure("initialized OpenBao without complete local state; use operator recovery")
+        if state.get("workloads_sha256", share_digest([])) != share_digest(workloads):
+            raise Failure("workload roles changed; reconcile the initialized instance before starting")
         if state.get("shares_sha256") != share_digest(shares):
             raise Failure("encrypted shares differ from the bootstrap record; use operator recovery")
         if health["sealed"]:
@@ -294,11 +353,12 @@ def ensure_vault(directory, vault, bootstrap):
     durable_json(directory, "shares.json", ciphertexts)
     unseal(vault, gpg, ciphertexts)
     health = wait_for(lambda: vault.api(HEALTH), "OpenBao active node")
-    vault.configure_operator(gpg.decrypt(response["root_token"]))
+    vault.configure_operator(gpg.decrypt(response["root_token"]), workloads)
     if health["sealed"] or not health.get("cluster_id"):
         raise Failure("OpenBao is not ready after bootstrap")
     durable_json(directory, "instance.json", {"cluster_id": health["cluster_id"],
-                 "shares_sha256": share_digest(ciphertexts), "bootstrap_complete": True})
+                 "shares_sha256": share_digest(ciphertexts), "workloads_sha256": share_digest(workloads),
+                 "bootstrap_complete": True})
     (directory / "bootstrap-pending.json").unlink()
     sync_directory(directory)
 

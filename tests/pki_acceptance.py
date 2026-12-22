@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Live standalone and external certificate-provider acceptance."""
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import ssl
+import socket
+import sys
+import tempfile
+
+from acceptance import HTTP, Stack, check, command, create_ca, leaf, podman, port, tls_context, wait, write
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import pki
+from securityctl import Failure, Vault, configured_workloads
+from unittest.mock import patch
+
+ACTOR = "spiffe://security.example.internal/workload/worker"
+OTHER = "spiffe://security.example.internal/workload/other"
+
+
+def rejected(action):
+    try:
+        action()
+    except (Failure, ssl.SSLError, OSError, RuntimeError, http.client.HTTPException):
+        return
+    raise AssertionError("invalid material was accepted")
+
+
+def private(directory, name):
+    path = directory / name
+    path.mkdir(mode=0o700)
+    return path
+
+
+def openbao(stack, vault, listener_ca, server_port, instance="vault"):
+    state = private(stack.directory, instance + "-data")
+    url = f"https://127.0.0.1:{server_port}"
+    shutil.copyfile(listener_ca, vault / "transport-ca.crt")
+    config = (pki.ROOT / "deploy/openbao/bao-pki.hcl").read_text().replace("https://127.0.0.1:18200", url)
+    write(vault / "bao.hcl", config)
+    stack.entry_args = {"openbao": ["server", "-config=/run/security/bao.hcl"]}
+    name = stack.start("openbao", stack.network(instance), "--entrypoint", "/usr/bin/bao",
+                       "--volume", f"{vault}:/run/security:ro,Z",
+                       "--volume", f"{state}:/bao/state:rw,Z", publish=f"{server_port}:8200",
+                       instance=instance)
+    return name, url
+
+
+def init_openbao(client):
+    wait(lambda: client.json("/v1/sys/health", 501))
+    result = client.json("/v1/sys/init", data={"secret_shares": 1, "secret_threshold": 1})
+    client.json("/v1/sys/unseal", data={"key": result["keys_base64"][0]})
+    wait(lambda: client.json("/v1/sys/health"))
+    return result["root_token"]
+
+
+def operator_setup(url, trust, operator, root, workloads):
+    with patch.dict(os.environ, {
+        "SECURITY_VAULT_URL": url, "SECURITY_VAULT_CA": str(trust),
+        "SECURITY_VAULT_OPERATOR_CERT": str(operator / "client.crt"),
+        "SECURITY_VAULT_OPERATOR_KEY": str(operator / "client.key"),
+        "SECURITY_VAULT_WORKLOADS": str(workloads),
+    }):
+        Vault().configure_operator(root, configured_workloads())
+
+
+def http_client(url, ca, directory):
+    return HTTP(url, tls_context(ca, directory / "client"))
+
+
+def standalone_auth(stack, root, vault, worker, other, operator, passwords, ca_state, network):
+    name, url = openbao(stack, vault, root, port())
+    op = http_client(url, root, operator)
+    root_token = init_openbao(op)
+    config = stack.directory / "workloads.json"
+    write(config, json.dumps({"workloads": [
+        {"name": "worker", "uri_san": ACTOR, "ca_file": str(root), "token_ttl": 2,
+         "token_max_ttl": 30},
+        {"name": "other", "uri_san": OTHER, "ca_file": str(root)},
+    ]}))
+    operator_setup(url, root, operator, root_token, config)
+
+    def login(client, role, status=200):
+        data = client.json("/v1/auth/cert/login", status, data={"name": role})
+        if status == 200:
+            return data["auth"]["client_token"]
+
+    operator_token = login(op, "security-operator")
+    op.json("/v1/kv/data/worker", data={"data": {"value": "synthetic"}}, token=operator_token)
+    op.json("/v1/kv/data/other", data={"data": {"value": "synthetic"}}, token=operator_token)
+    op.json("/v1/sys/mounts", 403, token=root_token)
+    first = http_client(url, root, pki.current_generation(worker))
+    second = http_client(url, root, pki.current_generation(other))
+    worker_token = login(first, "worker")
+    second_token = login(second, "other")
+    first.json("/v1/kv/data/worker", token=worker_token)
+    second.json("/v1/kv/data/other", token=second_token)
+    first.json("/v1/kv/data/other", 403, token=worker_token)
+    second.json("/v1/kv/data/worker", 403, token=second_token)
+    login(first, "other", (400, 403))
+    login(second, "worker", (400, 403))
+    wrong_ca = create_ca(stack.directory, "tenant-untrusted")
+    impostor = private(stack.directory, "impostor")
+    leaf(impostor / "client", "impostor", wrong_ca, "clientAuth", f"URI:{ACTOR}")
+    rejected(lambda: login(http_client(url, root, impostor), "worker"))
+    rejected(lambda: HTTP(url, tls_context(root)).json("/v1/sys/health"))
+    rejected(lambda: login(HTTP(url, tls_context(root, pki.current_generation(vault) / "server")), "worker"))
+    check(True, "Live OpenBao separates exact SAN roles, issuer trust, mTLS usages and secrets")
+
+    config = stack.directory / "live-renew.json"
+    write(config, json.dumps({"network": network, "identities": [
+        {"directory": str(worker), "kind": "client", "identity": ACTOR, "renew_before_seconds": 7300},
+    ]}))
+    pki.renew(config)
+    fresh = http_client(url, root, pki.current_generation(worker))
+    fresh.json("/v1/kv/data/worker", token=login(fresh, "worker"))
+    wait(lambda: first.json("/v1/kv/data/worker", 403, token=worker_token))
+    fresh.json("/v1/kv/data/worker", token=login(fresh, "worker"))
+    second.json("/v1/auth/token/renew-self", data={}, token=second_token)
+    second.json("/v1/auth/token/revoke-self", 204, data={}, token=second_token)
+    second.json("/v1/kv/data/other", 403, token=second_token)
+    check(True, "Rotated workload logs in; old token expires; renewal and revocation work")
+    return name
+
+
+def external_reload(stack, external, active, external_ca):
+    root = external_ca.with_suffix(".crt")
+    operator = private(stack.directory, "ext-operator")
+    leaf(operator / "client", "operator", external_ca, "clientAuth", f"URI:{OTHER}")
+    worker = private(stack.directory, "ext-worker")
+    leaf(worker / "client", "worker", external_ca, "clientAuth", f"URI:{ACTOR}")
+    name, url = openbao(stack, active, root, port(), "external-vault")
+    op = http_client(url, root, operator)
+    root_token = init_openbao(op)
+    config = stack.directory / "ext-workloads.json"
+    write(config, json.dumps({"workloads": [
+        {"name": "external", "uri_san": ACTOR, "ca_file": str(root)},
+    ]}))
+    operator_setup(url, root, operator, root_token, config)
+    operator_token = op.json("/v1/auth/cert/login", data={"name": "security-operator"})["auth"]["client_token"]
+    op.json("/v1/kv/data/external", data={"data": {"value": "external-issuer"}}, token=operator_token)
+
+    def peer():
+        context = tls_context(root, operator / "client")
+        with socket.create_connection(("127.0.0.1", int(url.rsplit(":", 1)[1])), timeout=4) as conn:
+            with context.wrap_socket(conn, server_hostname="127.0.0.1") as tls:
+                return tls.getpeercert(binary_form=True)
+
+    old = peer()
+    leaf(external / "server", "vault", external_ca, "serverAuth", "IP:127.0.0.1")
+    pki.activate(external, active, "server", "127.0.0.1")
+    podman("kill", "--signal=HUP", name)
+
+    def changed():
+        assert peer() != old
+        op.json("/v1/sys/health")
+
+    wait(changed)
+    client = http_client(url, root, worker)
+    token = client.json("/v1/auth/cert/login", data={"name": "external"})["auth"]["client_token"]
+    secret = client.json("/v1/kv/data/external", token=token)["data"]["data"]
+    check(secret["value"] == "external-issuer",
+          "External-only OpenBao presents the rotated leaf and accepts workload cert login")
+
+
+
+def generated_units(directory, active, ca_state, passwords, ca_image, keycloak_image):
+    auth = private(directory, "quadlet-auth")
+    db = private(directory, "quadlet-db")
+    write(active / "bao-pki.hcl", (pki.ROOT / "deploy/openbao/bao-pki.hcl").read_text())
+    socket_dir = private(directory, "spire-socket")
+    sio = socket_dir / "api.sock"
+    shared = private(directory, "spiffe-output")
+    script = pki.ROOT / "scripts/render-quadlets.py"
+    ca_only = private(directory, "quadlet-initial-ca")
+    command(sys.executable, "-B", str(script), "--output", str(ca_only), "--pki-mode", "standalone",
+            "--ca-only", "--ca-state", str(ca_state), "--ca-password-dir", str(passwords), "--ca-image", ca_image)
+    command("env", f"QUADLET_UNIT_DIRS={ca_only}", "systemd-analyze", "--user", "--generators=true",
+            "verify", "security-step-ca.service")
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(str(sio))
+        for mode in ("external-file", "standalone", "external-spiffe"):
+            output = private(directory, "quadlet-" + mode)
+            options = []
+            services = ["security-db.service", "security-keycloak.service", "security-openbao.service"]
+            if mode == "standalone":
+                options += ["--ca-state", str(ca_state), "--ca-password-dir", str(passwords),
+                            "--ca-image", ca_image]
+                services.append("security-step-ca.service")
+            if mode == "external-spiffe":
+                options += ["--spiffe-socket", str(sio), "--spiffe-output", str(shared)]
+                services.append("security-spiffe.service")
+            command(sys.executable, "-B", str(script), "--output", str(output), "--vault-runtime", str(active),
+                    "--auth-runtime", str(auth), "--db-runtime", str(db), "--keycloak-image", keycloak_image,
+                    "--pki-mode", mode, *options)
+            command("env", f"QUADLET_UNIT_DIRS={output}", "systemd-analyze", "--user",
+                    "--generators=true", "verify", *services)
+            assert (output / "security-step-ca.container").exists() == (mode == "standalone")
+    check(True, "Quadlet generator validates all modes and omits CA from both external modes")
+
+
+
+def exercise(directory, ca_image, keycloak_image):
+    stack = Stack(directory, None)
+    try:
+        passwords = private(directory, "passwords")
+        for name in ("password", "client", "server"):
+            write(passwords / name, secrets.token_urlsafe(32))
+        state = private(directory, "standalone")
+        pki.init_ca(state, passwords, "24h", "1h", "12h")
+        ca_state = state / "ca"
+        root = (ca_state / "certs/root_ca.crt").read_bytes()
+        pki.init_ca(state, passwords, "24h", "1h", "12h")
+        check(root == (ca_state / "certs/root_ca.crt").read_bytes(), "Standalone init preserves the CA root")
+        network = stack.network("pki")
+        ca_name = stack.prefix + "-step"
+        podman("run", "-d", "--name", ca_name, "--label", f"booeluo.fixture={stack.prefix}",
+               "--pull=never", "--network", network, "--network-alias=security-ca",
+               "--userns=keep-id:uid=1000,gid=1000", "--user=1000:1000", "--read-only",
+               "--read-only-tmpfs=false", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+               "--pids-limit=96", "--cpus=1", "--memory=384m", "--memory-swap=384m", "--ulimit=core=0:0",
+               "--volume", f"{ca_state}/config:/home/step/config:ro,Z",
+               "--volume", f"{ca_state}/certs:/home/step/certs:ro,Z",
+               "--volume", f"{ca_state}/issuer:/home/step/secrets:ro,Z",
+               "--volume", f"{ca_state}/db:/home/step/db:rw,Z",
+               "--volume", f"{passwords / 'password'}:/run/ca-password:ro,Z",
+               "--entrypoint", "/usr/local/bin/step-ca-unprivileged", ca_image,
+               "/home/step/config/ca.json", "--password-file=/run/ca-password")
+        stack.containers.append(ca_name)
+        ca = ca_state / "certs/root_ca.crt"
+
+        def ca_ready():
+            return pki.step(["ca", "health", "--ca-url=https://security-ca:9000", "--root=/run/root.crt"],
+                            mounts=[(ca, "/run/root.crt", "ro")], network=network)
+
+        wait(ca_ready)
+        stack.hardening(ca_name, "/bin/sh")
+        inventory = json.loads(podman("inspect", ca_name))[0]
+        check(all("offline" not in item["Source"] for item in inventory["Mounts"])
+              and inventory["HostConfig"]["ReadonlyRootfs"],
+              "CA runtime cannot see the offline root key and has a read-only root")
+        worker = private(directory, "worker")
+        other = private(directory, "other")
+        vault = private(directory, "vault")
+        pki.issue(ca_state, worker, "client", ACTOR, passwords / "client", network)
+        pki.issue(ca_state, other, "client", OTHER, passwords / "client", network)
+        pki.issue(ca_state, vault, "server", "127.0.0.1", passwords / "server", network)
+        check(True, "Standalone step-ca issues dedicated client and server identities")
+        old = pki.current_generation(worker)
+        config = directory / "renew.json"
+        write(config, json.dumps({"network": network, "identities": [
+            {"directory": str(worker), "kind": "client", "identity": ACTOR, "renew_before_seconds": 7300},
+        ]}))
+        stack.stop(ca_name)
+        rejected(lambda: pki.renew(config))
+        check(pki.current_generation(worker) == old, "CA outage keeps the last valid generation")
+        podman("start", ca_name)
+        wait(ca_ready)
+        pki.renew(config)
+        refreshed = pki.current_generation(worker)
+        check(old != refreshed and (old / "client.key").read_bytes() != (refreshed / "client.key").read_bytes()
+              and (refreshed / "ca.crt").read_bytes() == root, "Live CA rekeys after restart without changing trust")
+        rejected(lambda: pki.validate(refreshed, "client", OTHER))
+        wrong_usage = private(directory, "wrong-usage")
+        for source, target in (("server.crt", "client.crt"), ("server.key", "client.key"), ("ca.crt", "ca.crt")):
+            shutil.copyfile(pki.current_generation(vault) / source, wrong_usage / target)
+            (wrong_usage / target).chmod(0o600)
+        rejected(lambda: pki.validate(wrong_usage, "client", ACTOR))
+        unauthorized = private(directory, "unauthorized")
+        rejected(lambda: pki.issue(ca_state, unauthorized, "client", OTHER,
+                                   passwords / "password", network))
+        check(True, "Wrong identity, wrong usage and unauthorized enrollment fail closed")
+        server_previous = pki.current_generation(vault)
+        write(config, json.dumps({"network": network, "identities": [
+            {"directory": str(vault), "kind": "server", "identity": "127.0.0.1", "renew_before_seconds": 48000,
+             "ca_state": str(ca_state), "server_provisioner_password": str(passwords / "server")},
+        ]}))
+        pki.renew(config)
+        check(server_previous != pki.current_generation(vault), "Standalone server leaf rekeys")
+        operator = private(directory, "operator")
+        pki.issue(ca_state, operator, "client",
+                  "spiffe://security.example.internal/workload/operator", passwords / "client", network)
+        live = standalone_auth(stack, ca, vault, worker, other, pki.current_generation(operator),
+                               passwords, ca_state, network)
+        stack.stop(live)
+        stack.stop(ca_name)
+
+        external = private(directory, "external")
+        ext = create_ca(directory, "external-root")
+        leaf(external / "server", "vault", ext, "serverAuth", "IP:127.0.0.1")
+        shutil.copyfile(ext.with_suffix(".crt"), external / "ca.crt")
+        (external / "ca.crt").chmod(0o600)
+        active = private(directory, "active")
+        pki.activate(external, active, "server", "127.0.0.1")
+        rejected(lambda: pki.activate(external, active, "server", "127.0.0.2"))
+        rejected(lambda: pki.activate(unauthorized, active, "server", "127.0.0.1"))
+        previous = pki.current_generation(active)
+        (external / "server.key").write_bytes((refreshed / "client.key").read_bytes())
+        rejected(lambda: pki.activate(external, active, "server", "127.0.0.1"))
+        check(pki.current_generation(active) == previous, "External file rejects missing, wrong SAN and mismatched keys")
+        external_reload(stack, external, active, ext)
+        command("openssl", "x509", "-req", "-in", str(external / "server.csr"),
+                "-CA", str(ext.with_suffix(".crt")), "-CAkey", str(ext.with_suffix(".key")),
+                "-set_serial", "808070", "-not_before", "20200101000000Z", "-not_after", "20200102000000Z", "-extfile", str(external / "server.ext"),
+                "-out", str(external / "server.crt"))
+        rejected(lambda: pki.activate(external, active, "server", "127.0.0.1"))
+        check(True, "Expired external certificate fails activation")
+        if keycloak_image:
+            generated_units(directory, active, ca_state, passwords, ca_image, keycloak_image)
+    finally:
+        stack.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tmpdir", type=Path, required=True)
+    parser.add_argument("--ca-image", required=True)
+    parser.add_argument("--keycloak-image", help="also validate generated Quadlets")
+    args = parser.parse_args()
+    os.umask(0o077)
+    pki.rootless()
+    if command("findmnt", "--target", str(args.tmpdir), "--noheadings", "--output", "FSTYPE") != "tmpfs":
+        parser.error("fixture parent must be on tmpfs")
+    with tempfile.TemporaryDirectory(prefix="security-pki-", dir=args.tmpdir) as directory:
+        exercise(Path(directory), args.ca_image, args.keycloak_image)
+
+
+if __name__ == "__main__":
+    main()

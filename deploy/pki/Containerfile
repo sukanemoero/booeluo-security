@@ -1,0 +1,7 @@
+FROM docker.io/smallstep/step-ca@sha256:40a24695771024b747e556e82527c5a3e1a8064d5b0f88814a2b008d5f4b5d7b
+USER 0
+# The upstream binary has a low-port file capability. Our listener uses port
+# 9000; a regular copy omits that capability and works with cap-drop=ALL.
+RUN cp /usr/local/bin/step-ca /usr/local/bin/step-ca-unprivileged
+USER 1000:1000
+ENTRYPOINT ["/usr/local/bin/step-ca-unprivileged"]
