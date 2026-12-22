@@ -48,6 +48,12 @@ def main():
     parser.add_argument("--ca-port", default="19000")
     parser.add_argument("--vault-storage",
                         help="persistent host directory for OpenBao Raft (defaults to named Quadlet volume)")
+    parser.add_argument("--db-storage", choices=("persistent", "tmpfs"), default="persistent",
+                        help="managed PostgreSQL storage backend (default: persistent named volume)")
+    parser.add_argument("--external-db", action="store_true",
+                        help="connect Keycloak to an external PostgreSQL server instead of rendering security-db")
+    parser.add_argument("--require-tmpfs-runtime", action="store_true",
+                        help="require --auth-runtime/--db-runtime/--vault-runtime to reside on tmpfs")
     parser.add_argument("--platform-network",
                         help="optional existing internal Podman network shared with Core/Backend")
     parser.add_argument("--keycloak-alias", default="security-keycloak",
@@ -108,17 +114,28 @@ def main():
             values["VAULT_STORAGE_MOUNT"] = f"{instance}-openbao-state.volume:/bao/state:rw"
 
         managed_tls = False
+        use_db_volume = (not args.external_db) and (args.db_storage == "persistent")
         if not args.ca_only:
             values["KEYCLOAK_IMAGE_ID"] = args.keycloak_image
-            for role in ("auth", "db", "vault"):
+            required_roles = ("auth", "vault") if args.external_db else ("auth", "db", "vault")
+            for role in required_roles:
                 value = getattr(args, f"{role}_runtime")
                 if not value:
                     raise Failure(f"--{role}-runtime is required")
                 path = protected_path(value, directory=True)
-                if run("findmnt", "--target", str(path), "--noheadings", "--output", "FSTYPE").strip() != b"tmpfs":
-                    raise Failure("TLS material and the identity fixture database must reside on tmpfs")
+                if path == ROOT or ROOT in path.parents:
+                    raise Failure(f"--{role}-runtime must be outside the Git working tree")
+                if args.require_tmpfs_runtime:
+                    if run("findmnt", "--target", str(path), "--noheadings", "--output", "FSTYPE").strip() != b"tmpfs":
+                        raise Failure("TLS material and runtime directories must reside on tmpfs when --require-tmpfs-runtime is set")
                 values[role.upper() + "_RUNTIME"] = str(path)
-            paths = [Path(values[key]) for key in ("AUTH_RUNTIME", "DB_RUNTIME", "VAULT_RUNTIME")]
+            if not args.external_db:
+                if use_db_volume:
+                    values["DB_DATA_MOUNT"] = f"{instance}-db-data.volume:/var/lib/postgresql/data:rw,U"
+                else:
+                    values["DB_DATA_MOUNT"] = f"{values['DB_RUNTIME']}/data:/var/lib/postgresql/data:rw,Z"
+            runtime_keys = [role.upper() + "_RUNTIME" for role in required_roles]
+            paths = [Path(values[key]) for key in runtime_keys]
             if any(left == right or left in right.parents
                    for left in paths for right in paths if left is not right):
                 raise Failure("use separate runtime directories")
@@ -184,7 +201,18 @@ def main():
                 continue
             if template.name == "security-openbao-state.volume" and not use_volume:
                 continue
+            if template.name == "security-db.container.in" and args.external_db:
+                continue
+            if template.name == "security-db-data.volume" and not use_db_volume:
+                continue
             content = template.read_text()
+            if args.external_db:
+                content = content.replace("#@DB_DEPENDS@\n", "")
+            else:
+                content = content.replace(
+                    "#@DB_DEPENDS@",
+                    f"Requires={instance}-db.service\nAfter={instance}-db.service",
+                )
             if platform_line:
                 content = content.replace("#@PLATFORM_NETWORK@", platform_line)
                 content = content.replace("#@KEYCLOAK_ALIAS@", values["KEYCLOAK_ALIAS"])

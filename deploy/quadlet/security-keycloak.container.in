@@ -1,7 +1,6 @@
 [Unit]
 Description=Booeluo Security Keycloak (@INSTANCE@)
-Requires=@INSTANCE@-db.service
-After=@INSTANCE@-db.service
+#@DB_DEPENDS@
 
 [Container]
 Image=@KEYCLOAK_IMAGE_ID@

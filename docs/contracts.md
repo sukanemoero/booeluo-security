@@ -10,7 +10,7 @@
 | [step-ca 0.31.0](https://smallstep.com/docs/step-ca/configuration/) | Optional standalone application CA for workload and service certificates. Apache-2.0. |
 
 All runtime and build-stage images are pinned by immutable Linux/amd64 SHA-256
-digest (see [acceptance evidence](docs/acceptance.md)). The Keycloak build stage
+digest (see [acceptance evidence](acceptance.md)). The Keycloak build stage
 uses a pinned Eclipse Temurin JDK 21 image (`--network=none`) solely to compile
 and unit-test the SPI against Keycloak's own JARs; no build tools ship in the
 runtime image.
@@ -34,6 +34,8 @@ repositories:
 | `core-api-client` | Confidential (`client-secret` via `client_secret_basic` or `client_secret_post` + PKCE S256) | `core-api` (exact single) | RFC 9068 `at+jwt`, RS256, `client_id=core-api-client`, `jti`, `sid`, `acr`, `<= 300s` | `core.registry.read`, `core.registry.use`, `core.execution.delegate`. Cannot mint execution grants directly. |
 | `core-api` | Confidential (`client-secret`, no issuance flows) | Introspection caller for `aud=core-api` | RFC 7662 resource server only | Introspects live token/session state for `core-api` tokens; cannot mint tokens. |
 | `core-backend-execution` | Confidential (`client-x509`, exact `CN=core-backend-execution` + exact SPIFFE URI SAN) | `core-execution` (exact single) | RFC 9068 `at+jwt`, RS256, `client_id=core-backend-execution`, `jti`, `act.sub`, `acr=aal2`, `<= 60s` | `core.registry.execute` via `urn:booeluo:params:oauth:grant-type:execution-delegation` only. No refresh tokens. |
+| `backend-api` | Resource/audience client (bearer-only, no issuance flows) | `backend-api` (exact single) | Resource server audience target | Scopes `backend.jobs.read`, `backend.jobs.write`, `backend.admin`. |
+| `frontend-gateway` | Confidential (`client_secret_basic` + PKCE S256) | Separate single-audience tokens (`core-api` or `backend-api`) | RFC 9068 `at+jwt`, RS256, `client_id=frontend-gateway`, `jti`, `sid`, `acr`, `<= 300s` | Optional scopes for `core-api` (`core.library.*`, `core.favorites.write`, `core.registry.*`, `core.uploads.write`, `core.execution.delegate`) and `backend-api` (`backend.jobs.*`, `backend.admin`). Must request each audience in separate token calls. |
 
 ### Endpoints and token claim schemas
 
@@ -151,8 +153,8 @@ Execution grants are issued by Keycloak's token endpoint via the narrowly scoped
 2. **Independent human delegation verification:** The caller submits a
    `subject_token` (`subject_token_type=urn:ietf:params:oauth:token-type:access_token`).
    The SPI validates the JOSE header (`RS256`, `at+jwt`/`application/at+jwt`, no
-   `crit`/`jku`/`jwk`/`x5u`), verifies the signature against active/passive realm
-   keys, enforces `iss`, exact `aud=core-api`, allowlisted `client_id=core-api-client`,
+   `crit`/`jku`/`jwk`/`x5u`/`x5c`), verifies the signature against active/passive realm
+   keys, enforces `iss`, exact `aud=core-api`, allowlisted `client_id` (`core-api-client` or `frontend-gateway`),
    scope `core.execution.delegate`, required step-up assurance
    (`booeluo.execution.required.acr=aal2` by default on `core-backend-execution`,
    denying password-only `aal1` tokens with `insufficient_user_authentication`),

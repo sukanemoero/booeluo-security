@@ -47,7 +47,7 @@ public final class ExecutionDelegationValidator {
     )));
 
     private static final Set<String> FORBIDDEN_JOSE_HEADERS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-            "crit", "jku", "jwk", "x5u"
+            "crit", "jku", "jwk", "x5u", "x5c"
     )));
 
     private static final Pattern POSITIVE_ID = Pattern.compile("^[1-9][0-9]{0,18}$");

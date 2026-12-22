@@ -18,7 +18,7 @@ NoNewPrivileges=true
 Environment=POSTGRES_PASSWORD_FILE=/run/security/bootstrap-password
 Environment=POSTGRES_INITDB_ARGS=--auth-local=peer --auth-host=scram-sha-256
 Volume=@DB_RUNTIME@:/run/security:ro,Z
-Volume=@DB_RUNTIME@/data:/var/lib/postgresql/data:rw,Z
+Volume=@DB_DATA_MOUNT@
 Volume=@REPO@/deploy/postgres/init-keycloak.sql:/docker-entrypoint-initdb.d/10-keycloak.sql:ro,z
 Exec=postgres -c ssl=on -c ssl_cert_file=/run/security/server.crt -c ssl_key_file=/run/security/server.key -c ssl_ca_file=/run/security/client-ca.crt -c hba_file=/run/security/pg_hba.conf -c password_encryption=scram-sha-256
 PodmanArgs=--pids-limit=96 --memory=384m --cpus=1 --memory-swap=384m --ulimit=core=0:0

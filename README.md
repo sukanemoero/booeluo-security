@@ -27,8 +27,15 @@ All targets run under local Rootless Podman and a systemd user manager:
 | `make logs` | Show systemd user journal logs for the configured Security instance. |
 | `make test` | Run disposable Security and PKI suites (plus pinned Core and Backend peer suites when configured). |
 | `make unseal` | Unseal OpenBao using existing encrypted Shamir shares (never initializes). |
+| `make export-trust` | Export public CA bundle and peer endpoints (never exports private keys). |
 
-## Quickstart: build and run acceptance tests
+## Quickstart
+
+For standalone Rootless Podman installation (persistent or external PostgreSQL,
+local TLS certificates, OpenBao unseal, and peer connection), see
+[docs/install.md](docs/install.md).
+
+To build and run the disposable acceptance tests:
 
 On Linux as an unprivileged user, install Podman, Python 3.10+, OpenSSL, GnuPG,
 `keytool`, and `util-linux`. Pull the reviewed base digests once, build locally

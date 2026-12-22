@@ -35,9 +35,12 @@ ALLOWED_CONFIG_KEYS = frozenset({
     "SECURITY_GPG_HOME",
     "SECURITY_GPG_FINGERPRINT",
     "SECURITY_GPG_PUBLIC_KEY",
+    "SECURITY_GPG_PASSPHRASE_FILE",
+    "SECURITY_GPG_REQUIRE_TMPFS",
     "SECURITY_OIDC_ISSUER",
     "SECURITY_OIDC_DISCOVERY_URL",
     "SECURITY_OIDC_CA",
+    "SECURITY_TRUST_CA",
     "SECURITY_TRANSPORT_MODE",
     "SECURITY_EXPLICIT_PROXY_URL",
     "SECURITY_KEYCLOAK_IMAGE",
@@ -209,24 +212,40 @@ class GPG:
                 "GPG home is missing (cold host restarts clear tmpfs); repopulate from an approved key provider"
             )
         self.home = protected_path(home_path, directory=True)
-        if run("findmnt", "--target", str(self.home), "--noheadings", "--output", "FSTYPE").strip() != b"tmpfs":
-            raise Failure("the GPG home must be on tmpfs")
+        if self.home == ROOT or ROOT in self.home.parents:
+            raise Failure("the GPG home must be outside the Git working tree")
+        if os.environ.get("SECURITY_GPG_REQUIRE_TMPFS", "").strip().lower() in {"1", "true", "yes"}:
+            if run("findmnt", "--target", str(self.home), "--noheadings", "--output", "FSTYPE").strip() != b"tmpfs":
+                raise Failure("the GPG home must be on tmpfs when SECURITY_GPG_REQUIRE_TMPFS is enabled")
+        raw_passphrase_file = os.environ.get("SECURITY_GPG_PASSPHRASE_FILE", "").strip()
+        if raw_passphrase_file:
+            pf = protected_path(raw_passphrase_file)
+            if pf == ROOT or ROOT in pf.parents:
+                raise Failure("SECURITY_GPG_PASSPHRASE_FILE must be outside the Git working tree")
+            self.passphrase_file = pf
+        else:
+            self.passphrase_file = None
         self.public = protected_path(os.environ["SECURITY_GPG_PUBLIC_KEY"]).read_bytes()
         fingerprint = os.environ["SECURITY_GPG_FINGERPRINT"].upper()
         if not re.fullmatch(r"[A-F0-9]{40}|[A-F0-9]{64}", fingerprint):
             raise Failure("configure an exact GPG recipient fingerprint")
         self.fingerprint = fingerprint
 
+    def _pinentry_args(self):
+        if self.passphrase_file is not None:
+            return ("--pinentry-mode", "loopback", "--passphrase-file", str(self.passphrase_file))
+        return ("--pinentry-mode", "error")
+
     def command(self, *args, data=b""):
         return run("gpg", "--homedir", str(self.home), "--batch", "--no-tty",
-                   "--pinentry-mode", "error", *args, data=data)
+                   *self._pinentry_args(), *args, data=data)
 
     def ensure_secret_key(self):
         proc = run_capture("gpg", "--homedir", str(self.home), "--batch", "--no-tty",
                            "--with-colons", "--list-secret-keys", self.fingerprint)
         if proc.returncode != 0 or b"sec:" not in proc.stdout:
             raise Failure(
-                "GPG secret key is not present in tmpfs GPG home; repopulate from an approved key provider"
+                "GPG secret key is not present in GPG home; repopulate from an approved key provider"
             )
 
     def preflight(self):
@@ -247,7 +266,7 @@ class GPG:
     def _decrypt_bytes(self, ciphertext):
         self.ensure_secret_key()
         proc = run_capture("gpg", "--homedir", str(self.home), "--batch", "--no-tty",
-                           "--pinentry-mode", "error", "--decrypt", data=ciphertext)
+                           *self._pinentry_args(), "--decrypt", data=ciphertext)
         if proc.returncode != 0:
             stderr = proc.stderr.decode("utf-8", errors="replace").lower()
             if any(marker in stderr for marker in ("pinentry", "passphrase", "operation cancelled", "inappropriate ioctl")):
@@ -946,14 +965,52 @@ def show_logs(instance, components):
     return proc.returncode
 
 
+def export_trust(output_path=None):
+    ca_source = os.getenv("SECURITY_TRUST_CA") or os.getenv("SECURITY_OIDC_CA") or os.getenv("SECURITY_VAULT_CA")
+    if not ca_source:
+        raise Failure("configure SECURITY_TRUST_CA, SECURITY_OIDC_CA, or SECURITY_VAULT_CA before export-trust")
+    source_path = Path(ca_source)
+    if not source_path.is_file() or source_path.is_symlink():
+        raise Failure("trust CA source must be a regular file")
+    pem = source_path.read_text(encoding="utf-8")
+    validate_ca_bundle(pem)
+    exported = str(source_path)
+    if output_path:
+        dest = Path(output_path)
+        if dest == ROOT or ROOT in dest.resolve(strict=False).parents:
+            raise Failure("export-trust output must be outside the Git working tree")
+        dest.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        tmp = dest.parent / f".ca-export-{secrets.token_hex(6)}"
+        with tmp.open("x", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o644)
+            handle.write(pem)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, dest)
+        exported = str(dest)
+    issuer = os.getenv("SECURITY_OIDC_ISSUER", "https://localhost:18443/realms/booeluo")
+    vault_url = os.getenv("SECURITY_VAULT_URL", "https://127.0.0.1:18200")
+    print(json.dumps({
+        "ca_bundle": exported,
+        "oidc_issuer": issuer,
+        "openbao_url": vault_url,
+        "spiffe_identities": {
+            "backend": "spiffe://security.example.internal/workload/backend",
+            "core": "spiffe://security.example.internal/workload/core",
+            "frontend": "spiffe://security.example.internal/workload/frontend",
+        },
+    }, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
         choices=["build", "up", "down", "restart", "status", "logs", "test", "unseal",
-                 "install-quadlets", "uninstall-quadlets"],
+                 "install-quadlets", "uninstall-quadlets", "export-trust"],
     )
     parser.add_argument("--from", dest="source_dir", help="rendered Quadlet directory for install-quadlets")
+    parser.add_argument("--output", dest="output_path", help="destination file for export-trust")
     parser.add_argument("--instance", help="Security instance name (defaults to SECURITY_INSTANCE or security)")
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON for status")
     args = parser.parse_args()
@@ -967,6 +1024,9 @@ def main():
             return 0
         if args.action == "test":
             run_tests()
+            return 0
+        if args.action == "export-trust":
+            export_trust(args.output_path)
             return 0
         verify_rootless()
         if args.action == "install-quadlets":

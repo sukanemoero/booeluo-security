@@ -45,10 +45,11 @@ Populate the three `0700` tmpfs runtime directories (`0600` private keys):
   and operator-provisioned confidential client credentials (never commit secrets
   to Git). Follow [First login](first-login.md#keycloak-sign-in-as-an-administrator)
   for initial admin bootstrap.
-- **DB (`--db-runtime`):** `server.crt` (DNS SAN `security-db`), `server.key`,
-  `client-ca.crt`, `pg_hba.conf`, random `bootstrap-password`, and `data/`
-  (tmpfs for disposable fixtures; dedicated protected persistent storage outside
-  Git for non-ephemeral deployments).
+- **DB (`--db-runtime`, omitted when `--external-db` is set):** `server.crt`
+  (DNS SAN `security-db`), `server.key`, `client-ca.crt`, `pg_hba.conf`, and
+  random `bootstrap-password`. Database storage defaults to a persistent named
+  Quadlet volume (`--db-storage persistent`); pass `--db-storage tmpfs` only for
+  disposable fixtures (using `data/` under `--db-runtime`).
 
 Render to an empty staging directory (supports configurable `--instance`, ports,
 persistent Raft host `--vault-storage`, and an optional internal
