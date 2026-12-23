@@ -220,3 +220,20 @@ Keycloak DB state, all unseal markers, and encrypted snapshot backups; verify
 recovery or upgrade procedures on an isolated same-version instance before
 switching production traffic. Multi-node HA clustering and KMS/HSM auto-unseal
 remain unqualified release gates.
+
+## OCI image release gate
+
+From a clean checkout of the release commit, review its successful CI run before tagging:
+
+```bash
+gh run list --workflow acceptance.yml --commit "$(git rev-parse HEAD)" --status success
+# Proceed only after the CI run for HEAD is listed.
+git tag v0.2.0
+git push origin refs/tags/v0.2.0
+```
+
+Release tags and `main` pushes rerun CI before publishing to GHCR.
+The publish run summary and `digests` artifact contain immutable image references.
+Once `sukanemoero/booeluo` exists, optionally set the Actions secret
+`BOOELUO_DISPATCH_TOKEN` with Actions write access there. Its
+`update-images-lock.yml` must accept `source_repository` and `source_run_id`.

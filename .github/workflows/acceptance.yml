@@ -1,7 +1,9 @@
 name: Security rootless acceptance
-on:
+'on':
+  workflow_call:
   push:
     branches: [dev, main, 'integration/*']
+    tags: ['v*']
   pull_request:
     branches: [dev, main, 'integration/*']
   workflow_dispatch:
@@ -9,7 +11,7 @@ permissions:
   contents: read
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 jobs:
   acceptance:
     runs-on: ubuntu-24.04
@@ -18,11 +20,25 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Verify exact commit and Python scripts
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 - <<'PYTHON'
+          from pathlib import Path
+
+          for directory in ("scripts", "tests"):
+              for path in Path(directory).glob("*.py"):
+                  compile(path.read_bytes(), str(path), "exec")
+          PYTHON
       - name: Prepare rootless Podman and user systemd
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y podman uidmap slirp4netns fuse-overlayfs openssl gnupg openjdk-21-jre-headless
+          sudo apt-get install -y podman uidmap slirp4netns fuse-overlayfs openssl gnupg openjdk-21-jdk-headless
+          java_home="/usr/lib/jvm/java-21-openjdk-$(dpkg --print-architecture)"
+          "$java_home/bin/keytool" -help >/dev/null 2>&1
+          echo "JAVA_HOME=$java_home" >> "$GITHUB_ENV"
+          echo "$java_home/bin" >> "$GITHUB_PATH"
           uid=$(id -u)
           sudo loginctl enable-linger "$USER"
           sudo systemctl start "user@$uid.service"
@@ -40,12 +56,38 @@ jobs:
           podman pull "$(cat deploy/pki/step-ca.image)"
       - name: Build images and run Java SPI tests
         run: make build
+      - name: Render persistent, tmpfs and external database Quadlets
+        run: |
+          scratch=$(mktemp -d "$XDG_RUNTIME_DIR/security-render.XXXXXXXX")
+          mkdir -m 700 "$scratch"/{auth,db,vault,persistent,tmpfs,external}
+          image=$(podman image inspect -f '{{.Id}}' localhost/booeluo/security-keycloak:local)
+          for mode in persistent tmpfs external; do
+            if [[ "$mode" == external ]]; then
+              args=(--external-db)
+            else
+              args=(--db-storage "$mode" --db-runtime "$scratch/db")
+            fi
+            python3 -B scripts/render-quadlets.py --output "$scratch/$mode" \
+              --require-tmpfs-runtime --auth-runtime "$scratch/auth" \
+              --vault-runtime "$scratch/vault" --keycloak-image "$image" "${args[@]}"
+          done
+          test -f "$scratch/persistent/security-db.container"
+          test -f "$scratch/persistent/security-db-data.volume"
+          test -f "$scratch/tmpfs/security-db.container"
+          test ! -e "$scratch/tmpfs/security-db-data.volume"
+          test ! -e "$scratch/external/security-db.container"
       - name: Security and PKI acceptance
         run: SECURITY_TMPDIR="$XDG_RUNTIME_DIR" make test
       - name: Safe rootless diagnostics
         if: failure()
         run: |
-          podman version
+          set +e
           podman ps -a
           podman network ls
           podman volume ls
+          for container in $(podman ps -aq --filter status=exited); do
+            if [[ "$(podman inspect -f '{{.State.ExitCode}}' "$container")" != 0 ]]; then
+              podman logs --tail 60 "$container" || true
+            fi
+          done
+          true
