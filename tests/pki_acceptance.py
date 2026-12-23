@@ -339,8 +339,8 @@ def generated_units(directory, active, ca_state, passwords, ca_image, keycloak_i
                     "verify", "security-custom-db.service", "security-custom-keycloak.service",
                     "security-custom-openbao.service")
             assert f"Network={platform_net}" in (custom_out / "security-custom-keycloak.container").read_text()
-            assert "NetworkAlias=security-idp" in (custom_out / "security-custom-keycloak.container").read_text()
-            assert "NetworkAlias=security-vault" in (custom_out / "security-custom-openbao.container").read_text()
+            assert "PodmanArgs=--network-alias=security-idp " in (custom_out / "security-custom-keycloak.container").read_text()
+            assert "PodmanArgs=--network-alias=security-vault " in (custom_out / "security-custom-openbao.container").read_text()
         finally:
             podman("network", "rm", platform_net)
         # Invalid non-CA transport-ca.crt fails render-quadlets validation

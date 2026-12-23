@@ -97,9 +97,8 @@ def main():
             "VAULT_PORT": vault_port,
             "KEYCLOAK_PORT": keycloak_port,
             "CA_PORT": ca_port,
-            "PLATFORM_NETWORK": platform_line,
-            "KEYCLOAK_ALIAS": f"NetworkAlias={keycloak_alias}" if platform_line else "",
-            "VAULT_ALIAS": f"NetworkAlias={vault_alias}" if platform_line else "",
+            "KEYCLOAK_ALIAS": f"--network-alias={keycloak_alias}" if platform_line else "",
+            "VAULT_ALIAS": f"--network-alias={vault_alias}" if platform_line else "",
         }
         use_volume = True
         if args.vault_storage:
@@ -215,12 +214,9 @@ def main():
                 )
             if platform_line:
                 content = content.replace("#@PLATFORM_NETWORK@", platform_line)
-                content = content.replace("#@KEYCLOAK_ALIAS@", values["KEYCLOAK_ALIAS"])
-                content = content.replace("#@VAULT_ALIAS@", values["VAULT_ALIAS"])
             else:
                 content = content.replace("#@PLATFORM_NETWORK@\n", "")
-                content = content.replace("#@KEYCLOAK_ALIAS@\n", "")
-                content = content.replace("#@VAULT_ALIAS@\n", "")
+                content = re.sub(r"@(KEYCLOAK_ALIAS|VAULT_ALIAS)@ ", "", content)
             result = re.sub(r"@([A-Z_]+)@", lambda match: values[match.group(1)], content)
             if template.name == "security-openbao.container.in" and managed_tls:
                 result = result.replace("Exec=server -config=/run/security/bao.hcl",

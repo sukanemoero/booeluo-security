@@ -7,7 +7,6 @@ Image=@KEYCLOAK_IMAGE_ID@
 Pull=never
 Network=@INSTANCE@-identity.network
 #@PLATFORM_NETWORK@
-#@KEYCLOAK_ALIAS@
 PublishPort=127.0.0.1:@KEYCLOAK_PORT@:8443
 Label=io.booeluo.security.instance=@INSTANCE@
 User=1000:1000
@@ -21,7 +20,7 @@ Volume=@AUTH_RUNTIME@:/run/security:ro,Z
 Volume=@AUTH_RUNTIME@/import:/opt/keycloak/data/import:ro,Z
 Exec=--config-file=/run/security/keycloak.conf start --optimized --import-realm
 Environment=JAVA_OPTS_KC_HEAP=-XX:MaxRAMPercentage=60
-PodmanArgs=--read-only-tmpfs=false --pids-limit=256 --memory=1024m --cpus=2 --memory-swap=1024m --ulimit=core=0:0
+PodmanArgs=@KEYCLOAK_ALIAS@ --read-only-tmpfs=false --pids-limit=256 --memory=1024m --cpus=2 --memory-swap=1024m --ulimit=core=0:0
 
 [Service]
 SuccessExitStatus=143
