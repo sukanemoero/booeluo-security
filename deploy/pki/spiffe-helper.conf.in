@@ -1,0 +1,8 @@
+agent_address = "/run/spire/@SPIFFE_SOCKET_FILE@"
+cert_dir = "/run/pki"
+svid_file_name = "client.crt"
+svid_key_file_name = "client.key"
+svid_bundle_file_name = "ca.crt"
+cert_file_mode = 0600
+key_file_mode = 0600
+daemon_mode = true

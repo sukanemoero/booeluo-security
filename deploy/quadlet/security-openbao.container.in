@@ -1,0 +1,25 @@
+[Unit]
+Description=Booeluo Security OpenBao (@INSTANCE@)
+
+[Container]
+Image=docker.io/openbao/openbao@sha256:e4041d79e8d97bb94101afcaf3aee114717f4173ca2c68576ef6c815aaa5475f
+Pull=never
+Network=@INSTANCE@-vault.network
+#@PLATFORM_NETWORK@
+PublishPort=127.0.0.1:@VAULT_PORT@:8200
+Label=io.booeluo.security.instance=@INSTANCE@
+User=100:100
+UserNS=keep-id:uid=100,gid=100
+Exec=server -config=/run/security/bao.hcl
+Volume=@VAULT_RUNTIME@:/run/security:ro,Z
+Volume=@VAULT_STORAGE_MOUNT@
+ReadOnly=true
+Tmpfs=/tmp:rw,nosuid,nodev,noexec,mode=1777,size=64m
+DropCapability=ALL
+NoNewPrivileges=true
+PodmanArgs=--entrypoint=/usr/bin/bao --read-only-tmpfs=false --pids-limit=96 --memory=384m --cpus=1 --memory-swap=384m --ulimit=core=0:0
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60

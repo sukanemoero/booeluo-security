@@ -1,0 +1,126 @@
+name: Publish OCI images
+
+'on':
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: publish-oci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  ci:
+    uses: ./.github/workflows/acceptance.yml
+
+  cd:
+    name: Publish GHCR images
+    needs: [ci]
+    if: >-
+      needs.ci.result == 'success' &&
+      ((github.event_name == 'push' &&
+        (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digests: ${{ steps.publish.outputs.digests }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify exact commit and rootless Podman
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(podman --remote=false info --format '{{.Host.Security.Rootless}}')" = true
+      - name: Build custom images
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if [[ ! "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Git ref name is not a valid OCI image tag: $tag"
+            exit 1
+          fi
+          labels=(
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+            --label "org.opencontainers.image.revision=$GITHUB_SHA"
+            --label "org.opencontainers.image.version=$tag"
+            --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          )
+          : > "$RUNNER_TEMP/publish-images"
+          for service in keycloak pki; do
+            name=booeluo-security-keycloak
+            if [[ "$service" == pki ]]; then name=booeluo-security-step-ca; fi
+            podman build --format oci --network=none --cap-drop=ALL --security-opt=no-new-privileges \
+              "${labels[@]}" -f "deploy/$service/Containerfile" -t "ghcr.io/sukanemoero/$name:$tag" "deploy/$service"
+            echo "ghcr.io/sukanemoero/$name" >> "$RUNNER_TEMP/publish-images"
+          done
+      - name: Push images and record digests
+        id: publish
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/ghcr-auth.json"
+          podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
+          trap 'podman logout ghcr.io >/dev/null' EXIT
+
+          digest_dir=$(mktemp -d /tmp/booeluo-digests.XXXXXXXX)
+          printf '### Published OCI images\n\n| Image reference |\n| --- |\n' >> "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r image; do
+            for tag in "${GITHUB_REF_NAME}" "sha-${GITHUB_SHA:0:12}"; do
+              ref="$image:$tag"
+              digest_file="$digest_dir/${image##*/}-$tag.digest"
+              podman push --digestfile "$digest_file" "$image:$GITHUB_REF_NAME" "docker://$ref"
+              digest=$(cat "$digest_file")
+              [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+              printf '| `%s@%s` |\n' "$ref" "$digest" >> "$GITHUB_STEP_SUMMARY"
+              jq -cn --arg image "$image" --arg tag "$tag" --arg digest "$digest" \
+                '{image: $image, tag: $tag, digest: $digest, reference: ($image + ":" + $tag + "@" + $digest)}' \
+                >> "$digest_dir/entries.jsonl"
+            done
+          done < "$RUNNER_TEMP/publish-images"
+          jq -s --arg repository "$GITHUB_REPOSITORY" --arg commit "$GITHUB_SHA" \
+            '{repository: $repository, commit: $commit, images: .}' "$digest_dir/entries.jsonl" > digests.json
+          printf 'digests=%s\n' "$(jq -c . digests.json)" >> "$GITHUB_OUTPUT"
+      - name: Upload digest manifest
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests
+          path: digests.json
+          if-no-files-found: error
+      - name: Notify distribution workflow
+        env:
+          GH_TOKEN: ${{ secrets.BOOELUO_DISPATCH_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::notice::BOOELUO_DISPATCH_TOKEN is unset; skipping distribution dispatch."
+            exit 0
+          fi
+          if ! full_name=$(gh api repos/sukanemoero/booeluo --jq .full_name) ||
+             [[ "$full_name" != sukanemoero/booeluo ]]; then
+            echo "::notice::Distribution repository does not resolve to sukanemoero/booeluo; skipping dispatch."
+            exit 0
+          fi
+          gh workflow run update-images-lock.yml --repo sukanemoero/booeluo \
+            -f source_repository="$GITHUB_REPOSITORY" -f source_run_id="$GITHUB_RUN_ID"
+      - name: Rootless Podman diagnostics
+        if: failure()
+        run: |
+          podman ps -a || true
+          podman network ls || true
+          podman volume ls || true
+          for container in $(podman ps -aq --filter status=exited); do
+            if [[ "$(podman inspect -f '{{.State.ExitCode}}' "$container")" != 0 ]]; then
+              podman logs --tail 60 "$container" || true
+            fi
+          done

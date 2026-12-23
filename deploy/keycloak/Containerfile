@@ -1,0 +1,22 @@
+ARG KEYCLOAK_BASE=quay.io/keycloak/keycloak@sha256:7cc5baee489034dfc342026693464fb19fb184b40322e312fd4f63673452a276
+ARG JDK_IMAGE=docker.io/library/eclipse-temurin@sha256:2537ea1d5dea808ac260397dccf99d1c98b386677bb316a7c8554c504d232645
+
+FROM ${KEYCLOAK_BASE} AS keycloak-base
+
+FROM ${JDK_IMAGE} AS spi-builder
+COPY --from=keycloak-base /opt/keycloak/lib/lib/main /opt/keycloak-libs
+COPY extensions/execution-delegation /src
+WORKDIR /src
+RUN mkdir -p /tmp/build/classes /tmp/build/test-classes /tmp/build/out && \
+    javac --release 21 -Xlint:all -Werror -cp '/opt/keycloak-libs/*' -d /tmp/build/classes \
+      src/main/java/dev/booeluo/security/keycloak/*.java && \
+    javac --release 21 -Xlint:all -Werror -cp '/tmp/build/classes' -d /tmp/build/test-classes \
+      src/test/java/dev/booeluo/security/keycloak/ExecutionDelegationValidatorTest.java && \
+    java -cp '/tmp/build/classes:/tmp/build/test-classes' \
+      dev.booeluo.security.keycloak.ExecutionDelegationValidatorTest && \
+    cp -r src/main/resources/* /tmp/build/classes/ && \
+    jar cf /tmp/build/out/booeluo-execution-delegation.jar -C /tmp/build/classes .
+
+FROM ${KEYCLOAK_BASE}
+COPY --from=spi-builder /tmp/build/out/booeluo-execution-delegation.jar /opt/keycloak/providers/booeluo-execution-delegation.jar
+RUN /opt/keycloak/bin/kc.sh build --db=postgres --health-enabled=true --https-client-auth=request

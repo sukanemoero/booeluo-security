@@ -1,0 +1,24 @@
+[Unit]
+Description=Booeluo Security external SPIFFE certificate file delivery (@INSTANCE@)
+
+[Container]
+Image=@SPIFFE_IMAGE@
+Pull=never
+Network=none
+Label=io.booeluo.security.instance=@INSTANCE@
+User=1000:1000
+UserNS=keep-id:uid=1000,gid=1000
+Exec=-config /run/helper.conf
+Volume=@SPIFFE_SOCKET_DIR@:/run/spire:ro
+Volume=@SPIFFE_CONFIG@:/run/helper.conf:ro,Z
+Volume=@SPIFFE_OUTPUT@:/run/pki:rw,z
+ReadOnly=true
+DropCapability=ALL
+NoNewPrivileges=true
+PodmanArgs=--read-only-tmpfs=false --pids-limit=48 --memory=128m --memory-swap=128m --cpus=0.5 --ulimit=core=0:0
+
+[Service]
+UMask=0077
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=30

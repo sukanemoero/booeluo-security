@@ -1,0 +1,20 @@
+{
+  "network": "systemd-security-ca",
+  "identities": [
+    {
+      "directory": "/path/to/backend-tmpfs",
+      "kind": "client",
+      "identity": "spiffe://security.example.internal/workload/backend",
+      "renew_before_seconds": 1200
+    },
+    {
+      "directory": "/path/to/vault-tmpfs",
+      "kind": "server",
+      "identity": "127.0.0.1",
+      "renew_before_seconds": 3600,
+      "ca_state": "/path/to/ca-state/ca",
+      "server_provisioner_password": "/path/to/ca-passwords-tmpfs/server",
+      "reload_openbao": true
+    }
+  ]
+}
