@@ -13,10 +13,9 @@ Volume=@SPIFFE_SOCKET_DIR@:/run/spire:ro
 Volume=@SPIFFE_CONFIG@:/run/helper.conf:ro,Z
 Volume=@SPIFFE_OUTPUT@:/run/pki:rw,z
 ReadOnly=true
-ReadOnlyTmpfs=false
 DropCapability=ALL
 NoNewPrivileges=true
-PodmanArgs=--pids-limit=48 --memory=128m --memory-swap=128m --cpus=0.5 --ulimit=core=0:0
+PodmanArgs=--read-only-tmpfs=false --pids-limit=48 --memory=128m --memory-swap=128m --cpus=0.5 --ulimit=core=0:0
 
 [Service]
 UMask=0077

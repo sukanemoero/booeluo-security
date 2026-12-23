@@ -5,12 +5,10 @@ Description=Booeluo Security standalone certificate authority (@INSTANCE@)
 Image=@STEP_CA_IMAGE@
 Pull=never
 Network=@INSTANCE@-ca.network
-NetworkAlias=security-ca
 PublishPort=127.0.0.1:@CA_PORT@:9000
 Label=io.booeluo.security.instance=@INSTANCE@
 User=1000:1000
 UserNS=keep-id:uid=1000,gid=1000
-Entrypoint=/usr/local/bin/step-ca-unprivileged
 Exec=/home/step/config/ca.json --password-file=/run/ca-password/password
 Volume=@CA_STATE@/config:/home/step/config:ro,Z
 Volume=@CA_STATE@/certs:/home/step/certs:ro,Z
@@ -21,10 +19,9 @@ HealthCmd=/usr/local/bin/step ca health --ca-url=https://localhost:9000 --root=/
 HealthInterval=30s
 HealthRetries=3
 ReadOnly=true
-ReadOnlyTmpfs=false
 DropCapability=ALL
 NoNewPrivileges=true
-PodmanArgs=--pids-limit=96 --memory=384m --memory-swap=384m --cpus=1 --ulimit=core=0:0
+PodmanArgs=--network-alias=security-ca --entrypoint=/usr/local/bin/step-ca-unprivileged --read-only-tmpfs=false --pids-limit=96 --memory=384m --memory-swap=384m --cpus=1 --ulimit=core=0:0
 
 [Service]
 Restart=on-failure

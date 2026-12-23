@@ -13,7 +13,6 @@ Label=io.booeluo.security.instance=@INSTANCE@
 User=1000:1000
 UserNS=keep-id:uid=1000,gid=1000
 ReadOnly=true
-ReadOnlyTmpfs=false
 Tmpfs=/tmp:rw,nosuid,nodev,noexec,mode=1777,size=64m
 Tmpfs=/opt/keycloak/data:rw,nosuid,nodev,noexec,mode=1777,size=64m
 DropCapability=ALL
@@ -22,7 +21,7 @@ Volume=@AUTH_RUNTIME@:/run/security:ro,Z
 Volume=@AUTH_RUNTIME@/import:/opt/keycloak/data/import:ro,Z
 Exec=--config-file=/run/security/keycloak.conf start --optimized --import-realm
 Environment=JAVA_OPTS_KC_HEAP=-XX:MaxRAMPercentage=60
-PodmanArgs=--pids-limit=256 --memory=1024m --cpus=2 --memory-swap=1024m --ulimit=core=0:0
+PodmanArgs=--read-only-tmpfs=false --pids-limit=256 --memory=1024m --cpus=2 --memory-swap=1024m --ulimit=core=0:0
 
 [Service]
 SuccessExitStatus=143

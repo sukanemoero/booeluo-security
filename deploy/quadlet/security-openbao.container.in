@@ -11,16 +11,14 @@ PublishPort=127.0.0.1:@VAULT_PORT@:8200
 Label=io.booeluo.security.instance=@INSTANCE@
 User=100:100
 UserNS=keep-id:uid=100,gid=100
-Entrypoint=/usr/bin/bao
 Exec=server -config=/run/security/bao.hcl
 Volume=@VAULT_RUNTIME@:/run/security:ro,Z
 Volume=@VAULT_STORAGE_MOUNT@
 ReadOnly=true
-ReadOnlyTmpfs=false
 Tmpfs=/tmp:rw,nosuid,nodev,noexec,mode=1777,size=64m
 DropCapability=ALL
 NoNewPrivileges=true
-PodmanArgs=--pids-limit=96 --memory=384m --cpus=1 --memory-swap=384m --ulimit=core=0:0
+PodmanArgs=--entrypoint=/usr/bin/bao --read-only-tmpfs=false --pids-limit=96 --memory=384m --cpus=1 --memory-swap=384m --ulimit=core=0:0
 
 [Service]
 Restart=on-failure
