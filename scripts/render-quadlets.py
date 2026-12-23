@@ -97,8 +97,6 @@ def main():
             "VAULT_PORT": vault_port,
             "KEYCLOAK_PORT": keycloak_port,
             "CA_PORT": ca_port,
-            "KEYCLOAK_ALIAS": f"--network-alias={keycloak_alias}" if platform_line else "",
-            "VAULT_ALIAS": f"--network-alias={vault_alias}" if platform_line else "",
         }
         use_volume = True
         if args.vault_storage:
@@ -189,6 +187,10 @@ def main():
             helper.write_text(conf.replace("@SPIFFE_SOCKET_FILE@", socket_path.name))
         elif args.spiffe_socket or args.spiffe_output:
             raise Failure("Agent socket options require external-spiffe mode")
+        platform_aliases = {
+            "security-keycloak.container.in": keycloak_alias,
+            "security-openbao.container.in": vault_alias,
+        }
         for template in sorted((ROOT / "deploy/quadlet").iterdir()):
             if args.ca_only and template.name not in {"security-step-ca.container.in", "security-ca.network"}:
                 continue
@@ -214,9 +216,11 @@ def main():
                 )
             if platform_line:
                 content = content.replace("#@PLATFORM_NETWORK@", platform_line)
+                if alias := platform_aliases.get(template.name):
+                    # Podman 4.9 supports the CLI flag but not the NetworkAlias Quadlet key.
+                    content = content.replace("PodmanArgs=", f"PodmanArgs=--network-alias={alias} ", 1)
             else:
                 content = content.replace("#@PLATFORM_NETWORK@\n", "")
-                content = re.sub(r"@(KEYCLOAK_ALIAS|VAULT_ALIAS)@ ", "", content)
             result = re.sub(r"@([A-Z_]+)@", lambda match: values[match.group(1)], content)
             if template.name == "security-openbao.container.in" and managed_tls:
                 result = result.replace("Exec=server -config=/run/security/bao.hcl",
