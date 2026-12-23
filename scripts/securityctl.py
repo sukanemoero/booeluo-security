@@ -654,7 +654,7 @@ def verify_owned_units(instance):
             if load_state.stdout.decode().strip() != "not-found":
                 raise Failure(f"refusing to manage foreign unit {unit}")
             continue
-        p = Path(source_path)
+        p = Path(source_path).resolve()
         if not (p.parent.parent == state_root and p.parent.name.startswith(f"{instance}.")
                 and p.name == f"{instance}-{suffix}"
                 and (p.parent / ".booeluo-security-lifecycle").is_file()):
@@ -733,12 +733,30 @@ def install_quadlets(instance, source_dir):
         marker = stage / ".booeluo-security-lifecycle"
         marker.write_text(instance + "\n", encoding="utf-8")
         marker.chmod(0o600)
+        # Podman 4.9 does not descend into symlinked subdirectories. Publish
+        # individual Quadlet links while retaining the atomic generation pointer.
+        for entry in stage.iterdir():
+            if entry.suffix not in (".container", ".network", ".volume", ".image", ".kube"):
+                continue
+            if not entry.name.startswith(f"{instance}-"):
+                raise Failure("unexpected Quadlet instance prefix")
+            link = unit_root / entry.name
+            expected = destination / entry.name
+            if link.exists() or link.is_symlink():
+                if not link.is_symlink() or Path(os.readlink(link)) != expected:
+                    raise Failure(f"refusing to replace foreign Quadlet {link}")
+            else:
+                link.symlink_to(expected)
         pending = state_root / f".{instance}.{secrets.token_hex(6)}.link"
         pending.symlink_to(stage)
         os.replace(pending, destination)
         pending = None
         run("systemctl", "--user", "daemon-reload")
         verify_owned_units(instance)
+        for unit in services:
+            load = run_capture("systemctl", "--user", "show", "-p", "LoadState", "--value", unit)
+            if load.returncode or load.stdout.strip() != b"loaded":
+                raise Failure(f"generated unit {unit} is not loaded")
         print(f"Installed Quadlets for {instance}: {', '.join(services)}")
     except Exception:
         if pending and pending.is_symlink():
@@ -758,6 +776,9 @@ def uninstall_quadlets(instance):
     units = [unit for _, unit in discover_units(instance)]
     for unit in reversed(units):
         run_capture("systemctl", "--user", "stop", unit)
+    for link in destination.parent.glob(f"{instance}-*"):
+        if link.is_symlink() and Path(os.readlink(link)) == destination / link.name:
+            link.unlink()
     destination.unlink()
     if state_root.is_dir():
         for entry in state_root.iterdir():
