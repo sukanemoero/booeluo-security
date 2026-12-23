@@ -28,7 +28,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import pki
 import securityctl
 
-BACKEND_REVISION = "8603d00153e7bba30f559b9ec20da25fe8ebc188b7281b012dae1c715d54c2ac"
+BACKEND_REVISION = (
+    os.getenv("BACKEND_EXPECTED_SHA", "").strip()
+    or "8603d00153e7bba30f559b9ec20da25fe8ebc188b7281b012dae1c715d54c2ac"
+)
 CORE_SPIFFE_URI = "spiffe://security.example.internal/workload/core"
 
 GO_PROBE_MAIN = r'''package main
