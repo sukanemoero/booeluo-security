@@ -21,7 +21,10 @@ from acceptance import (
     HTTP, Stack, b64, check, command, create_ca, decode_b64, leaf, podman, port, tls_context, totp_code, wait, write,
 )
 
-CORE_REVISION = "f73a7716c9021d024eee17ece14d021d39dcf2ab"
+CORE_REVISION = (
+    os.getenv("CORE_EXPECTED_SHA", "").strip()
+    or "f73a7716c9021d024eee17ece14d021d39dcf2ab"
+)
 FIXTURE_SUBJECT = "dbed48ce-ec4d-4ddb-8b22-51f46c638c6d"
 OTHER_SUBJECT = "e7a2b419-5c3a-4f9e-9b18-8c42d1a06f3e"
 BACKEND_SPIFFE_URI = "spiffe://security.example.internal/workload/backend"

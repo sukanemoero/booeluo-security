@@ -1,6 +1,6 @@
 # First login
 
-Complete the [local setup](operations.md#prepare-quadlets) before starting
+Complete the [local setup](operations.md#prepare-and-install-quadlets) before starting
 either service. There are no default usernames or passwords.
 
 ## Keycloak: sign in as an administrator
@@ -44,7 +44,7 @@ You do not need the initial root token. `make up` registers the operator
 certificate and revokes the initial root token after checking operator access.
 
 After `make up`, install `curl` and `jq` if needed. Run this in Bash with the three certificate paths from the
-[local setup](operations.md#lifecycle-configuration). It signs in, lists
+[local setup](operations.md#lifecycle-configuration-and-targets). It signs in, lists
 the configured secret engines, and signs out. The temporary token stays in
 the shell and is not printed, passed as an argument, or saved to a file.
 It expires in five minutes if the sign-out request cannot finish.

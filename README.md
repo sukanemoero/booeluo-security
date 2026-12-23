@@ -9,8 +9,9 @@ This repository provides Keycloak 26.8.4 (with a narrowly scoped execution
 delegation grant SPI) and OpenBao 2.7.4 as independent Rootless Podman services,
 with a dedicated PostgreSQL 17.12 instance for Keycloak and optional standalone
 step-ca 0.31.0 PKI. Browser SSO, RFC 9068 API tokens, mTLS-authenticated
-execution delegation, and RS256 signing-key rotation are verified against a
-pinned disposable Core build (`f73a7716`).
+execution delegation, RS256 signing-key rotation, and scoped OpenBao provider
+secret resolution are verified against pinned disposable Core (`f73a7716`) and
+real pinned Backend (`8603d00`) peer clients.
 
 ## Lifecycle interface
 
@@ -22,12 +23,19 @@ All targets run under local Rootless Podman and a systemd user manager:
 | `make up` | Start installed Security units, initialize fresh OpenBao storage, and unseal. |
 | `make down` | Stop Security units without deleting persistent state or unseal records. |
 | `make restart` | Restart units and restore OpenBao and Keycloak readiness. |
-| `make status` | Report per-component and aggregate health/readiness. |
+| `make status` | Report separated liveness, capability readiness, transport mode, and aggregate state (`securityctl.py status --json` for JSON). |
 | `make logs` | Show systemd user journal logs for the configured Security instance. |
-| `make test` | Run disposable Security and PKI acceptance suites (and Core suite when configured). |
+| `make test` | Run disposable Security and PKI suites (plus pinned Core and Backend peer suites when configured). |
 | `make unseal` | Unseal OpenBao using existing encrypted Shamir shares (never initializes). |
+| `make export-trust` | Export public CA bundle and peer endpoints (never exports private keys). |
 
-## Quickstart: build and run acceptance tests
+## Quickstart
+
+For standalone Rootless Podman installation (persistent or external PostgreSQL,
+local TLS certificates, OpenBao unseal, and peer connection), see
+[docs/install.md](docs/install.md).
+
+To build and run the disposable acceptance tests:
 
 On Linux as an unprivileged user, install Podman, Python 3.10+, OpenSSL, GnuPG,
 `keytool`, and `util-linux`. Pull the reviewed base digests once, build locally
@@ -46,8 +54,9 @@ SECURITY_TMPDIR=/tmp make test
 Fixture listeners bind dynamically allocated loopback ports on isolated internal
 networks with fresh TLS material and separate state. Run individual gates with
 `tests/acceptance.py --only vault|identity|lifecycle`. See
-[acceptance evidence](docs/acceptance.md#core) for running the disposable Core
-interoperability suite via `SECURITY_CORE_SOURCE` and `SECURITY_CORE_IMAGE`.
+[acceptance evidence](docs/acceptance.md#peer-interoperability) for running the
+pinned Core (`SECURITY_CORE_SOURCE`, `SECURITY_CORE_IMAGE`) and Backend
+(`SECURITY_BACKEND_SOURCE`) peer interoperability suites.
 
 - [Component choices and integration contracts](docs/contracts.md)
 - [Lifecycle setup, Quadlet installation, and recovery](docs/operations.md)

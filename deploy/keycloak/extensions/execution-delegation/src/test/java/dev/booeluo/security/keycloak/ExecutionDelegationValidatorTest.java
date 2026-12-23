@@ -136,7 +136,7 @@ public final class ExecutionDelegationValidatorTest {
         hs256.put("alg", "HS256");
         expectFailure(() -> ExecutionDelegationValidator.validateSubjectHeader(hs256), "invalid_grant");
 
-        for (String forbidden : Arrays.asList("crit", "jku", "jwk", "x5u")) {
+        for (String forbidden : Arrays.asList("crit", "jku", "jwk", "x5u", "x5c")) {
             Map<String, Object> hdr = validHeader();
             hdr.put(forbidden, "evil");
             expectFailure(() -> ExecutionDelegationValidator.validateSubjectHeader(hdr), "invalid_grant");

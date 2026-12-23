@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib import error, parse, request
 from concurrent.futures import ThreadPoolExecutor
@@ -111,6 +112,99 @@ def leaf(path, subject, ca, eku, san=None):
             "-CA", str(ca.with_suffix(".crt")), "-CAkey", str(ca.with_suffix(".key")),
             "-set_serial", f"0x{secrets.token_hex(16)}", "-days", "1",
             "-extfile", str(path.with_suffix(".ext")), "-out", str(path.with_suffix(".crt")))
+
+
+class ConnectProxy:
+    """Minimal loopback HTTP CONNECT tunnel for testing explicit_proxy without terminating TLS."""
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.sock.settimeout(0.5)
+        self.port = self.sock.getsockname()[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.requests = 0
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                client, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(client,), daemon=True).start()
+
+    def _handle(self, client):
+        upstream = None
+        try:
+            client.settimeout(5)
+            buf = b""
+            while b"\r\n\r\n" not in buf and len(buf) < 4096:
+                chunk = client.recv(1024)
+                if not chunk:
+                    return
+                buf += chunk
+            first = buf.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+            parts = first.split()
+            if len(parts) < 2 or parts[0] != "CONNECT":
+                client.sendall(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+                return
+            host, raw_port = parts[1].rsplit(":", 1)
+            if host not in ("127.0.0.1", "localhost", "::1", "[::1]"):
+                client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                return
+            upstream = socket.create_connection((host.strip("[]"), int(raw_port)), timeout=5)
+            with self._lock:
+                self.requests += 1
+            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            client.settimeout(15)
+            upstream.settimeout(15)
+
+            def pipe(src, dst):
+                try:
+                    while data := src.recv(8192):
+                        dst.sendall(data)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        dst.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+
+            t1 = threading.Thread(target=pipe, args=(client, upstream), daemon=True)
+            t2 = threading.Thread(target=pipe, args=(upstream, client), daemon=True)
+            t1.start()
+            t2.start()
+            t1.join(15)
+            t2.join(15)
+        except OSError:
+            pass
+        finally:
+            try:
+                client.close()
+            except OSError:
+                pass
+            if upstream:
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
+
+    def stop(self):
+        self._stop.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self._thread.join(3)
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -970,6 +1064,7 @@ def identity_acceptance(stack):
     )
 
     # Fresh login on core-api-client to verify authenticated RFC 7009 token revocation
+    # and client_secret_basic compatibility (used by Frontend OidcBffClient)
     api_browser2 = HTTP(origin, tls_context(stack.auth_ca.with_suffix(".crt")), cookies=True)
     v_rev = secrets.token_urlsafe(48)
     _, html = api_browser2.call(auth + "?" + parse.urlencode({
@@ -982,23 +1077,68 @@ def identity_acceptance(stack):
     hdrs, _ = api_browser2.call(p_rev.forms["kc-form-login"]["action"], (302, 303),
                                 form={"username": "fixture-user", "password": password})
     rev_code = parse.parse_qs(parse.urlsplit(hdrs["Location"]).query)["code"][0]
-    rev_tokens = api_browser2.json(token_url, form={
-        "grant_type": "authorization_code", "client_id": "core-api-client", "client_secret": api_secret,
-        "redirect_uri": api_cb, "code": rev_code, "code_verifier": v_rev,
-    })
-    plain.call(revoke_url, 200, form={
-        "client_id": "core-api-client", "client_secret": api_secret,
-        "token": rev_tokens["refresh_token"], "token_type_hint": "refresh_token",
-    })
-    plain.json(token_url, 400, form={
-        "grant_type": "refresh_token", "client_id": "core-api-client",
-        "client_secret": api_secret, "refresh_token": rev_tokens["refresh_token"],
-    })
+    basic_auth = "Basic " + base64.b64encode(
+        f"{parse.quote('core-api-client', safe='')}:{parse.quote(api_secret, safe='')}".encode()
+    ).decode("ascii")
+    rev_tokens = api_browser2.json(
+        token_url,
+        headers={"Authorization": basic_auth},
+        form={
+            "grant_type": "authorization_code",
+            "redirect_uri": api_cb, "code": rev_code, "code_verifier": v_rev,
+        },
+    )
+    rev_rotated = plain.json(
+        token_url,
+        headers={"Authorization": basic_auth},
+        form={"grant_type": "refresh_token", "refresh_token": rev_tokens["refresh_token"]},
+    )
+    assert rev_rotated["refresh_token"] != rev_tokens["refresh_token"]
+    plain.call(
+        revoke_url, 200,
+        headers={"Authorization": basic_auth},
+        form={"token": rev_rotated["refresh_token"], "token_type_hint": "refresh_token"},
+    )
+    plain.json(
+        token_url, 400,
+        headers={"Authorization": basic_auth},
+        form={"grant_type": "refresh_token", "refresh_token": rev_rotated["refresh_token"]},
+    )
     rev_inactive = plain.json(introspect_url, form={
-        "client_id": "core-api", "client_secret": rs_secret, "token": rev_tokens["access_token"],
+        "client_id": "core-api", "client_secret": rs_secret, "token": rev_rotated["access_token"],
     })
     check(rev_inactive.get("active") is False,
-          "Authenticated RFC 7009 revocation invalidates refresh token and deactivates introspection")
+          "Authenticated client_secret_basic exchange, refresh rotation, and RFC 7009 revocation deactivate introspection")
+
+    # Verify encrypted Keycloak PostgreSQL backup via pg_dump + GPG (no cleartext persisted)
+    db_gpg_home = stack.directory / "db-backup-gpg"
+    db_gpg_home.mkdir(mode=0o700)
+    db_gpg = ("gpg", "--homedir", str(db_gpg_home), "--batch", "--no-tty")
+    try:
+        command(*db_gpg, "--pinentry-mode", "loopback", "--passphrase-fd", "0",
+                "--quick-generate-key", "Keycloak DB Backup", "rsa2048", "default", "1d", stdin=b"\n")
+        db_fpr = next(line.split(":")[9] for line in command(*db_gpg, "--with-colons", "--list-keys").splitlines()
+                      if line.startswith("fpr:"))
+        command(*db_gpg, "--pinentry-mode", "loopback", "--passphrase-fd", "0",
+                "--quick-add-key", db_fpr, "rsa2048", "encr", "1d", stdin=b"\n")
+        dump_sql = subprocess.run(
+            ["podman", "exec", db, "pg_dump", "-U", "postgres", "keycloak"],
+            capture_output=True, timeout=30, check=True,
+        ).stdout
+        assert b"PostgreSQL database dump" in dump_sql and b"booeluo" in dump_sql
+        enc_dump = subprocess.run(
+            [*db_gpg, "--trust-model", "always", "--recipient", db_fpr, "--encrypt"],
+            input=dump_sql, capture_output=True, timeout=30, check=True,
+        ).stdout
+        assert b"PostgreSQL database dump" not in enc_dump and b"booeluo" not in enc_dump
+        dec_dump = subprocess.run(
+            [*db_gpg, "--pinentry-mode", "error", "--decrypt"],
+            input=enc_dump, capture_output=True, timeout=30, check=True,
+        ).stdout
+        check(dec_dump == dump_sql, "Keycloak PostgreSQL encrypted pg_dump backup omits cleartext and decrypts intact")
+    finally:
+        subprocess.run(["gpgconf", "--homedir", str(db_gpg_home), "--kill", "gpg-agent"],
+                       capture_output=True, check=False)
 
     stack.hardening(idp, "/bin/bash")
     stack.hardening(db, "/bin/sh")
@@ -1150,6 +1290,51 @@ def quadlet_systemd_acceptance(directory, keycloak_image):
         status_out = make_target("status")
         check("OpenBao:" in status_out and "Keycloak:" in status_out and "Aggregate: ready" in status_out,
               "Isolated Quadlet installation starts cleanly via make up/status and reports component and aggregate readiness")
+        status_json = json.loads(ctl("status", "--json"))
+        check(
+            status_json["schema_version"] == 1
+            and status_json["transport_mode"] == "native_tls"
+            and status_json["aggregate"] == "ready"
+            and status_json["components"]["openbao"]["liveness"] == "up"
+            and status_json["components"]["openbao"]["capabilities"]["secrets"] == "ready"
+            and status_json["components"]["keycloak"]["liveness"] == "up"
+            and status_json["components"]["keycloak"]["capabilities"]["oidc"] == "ready",
+            "Machine-readable status --json reports separated liveness and capability readiness",
+        )
+
+        # Verify explicit_proxy transport mode separately from native_tls and enforce fail-closed no-bypass
+        for bad_transport in (
+            {"SECURITY_TRANSPORT_MODE": "native_tls", "SECURITY_EXPLICIT_PROXY_URL": "http://127.0.0.1:15001"},
+            {"SECURITY_TRANSPORT_MODE": "explicit_proxy"},
+            {"SECURITY_TRANSPORT_MODE": "explicit_proxy", "SECURITY_EXPLICIT_PROXY_URL": "http://proxy.example.invalid:8080"},
+        ):
+            ctl("status", "--json", expect=1, custom_env=env | bad_transport)
+        proxy = ConnectProxy()
+        try:
+            proxy_env = env | {
+                "SECURITY_TRANSPORT_MODE": "explicit_proxy",
+                "SECURITY_EXPLICIT_PROXY_URL": proxy.url,
+            }
+            proxied_status = json.loads(ctl("status", "--json", custom_env=proxy_env))
+            assert proxied_status["transport_mode"] == "explicit_proxy"
+            assert proxied_status["aggregate"] == "ready"
+            assert proxy.requests >= 2
+        finally:
+            proxy.stop()
+        # Stopping the explicit proxy must fail closed with zero automatic direct bypass
+        bypass_out = ctl("status", "--json", expect=1, custom_env=env | {
+            "SECURITY_TRANSPORT_MODE": "explicit_proxy",
+            "SECURITY_EXPLICIT_PROXY_URL": proxy.url,
+        })
+        bypass_doc = json.loads(bypass_out)
+        check(
+            bypass_doc["aggregate"] == "degraded"
+            and bypass_doc["components"]["openbao"]["ready"] is False
+            and bypass_doc["components"]["keycloak"]["ready"] is False
+            and bypass_doc["components"]["openbao"]["liveness"] == "up"
+            and bypass_doc["components"]["keycloak"]["liveness"] == "up",
+            "Explicit proxy mode verifies end-to-end TLS/mTLS and fails closed without direct bypass when proxy stops",
+        )
         logs_out = make_target("logs")
         check(bool(logs_out.strip()), "make logs returns journalctl output for isolated instance")
 
@@ -1197,6 +1382,15 @@ def quadlet_systemd_acceptance(directory, keycloak_image):
         check("OpenBao: unit=active" in degraded_kc and "sealed=False" in degraded_kc
               and "Keycloak: unit=inactive" in degraded_kc,
               "Keycloak outage leaves OpenBao running and unsealed")
+        command("systemctl", "--user", "start", f"{instance}-keycloak.service")
+        wait(lambda: ctl("status", "--json"))
+        kc_recovered = json.loads(ctl("status", "--json"))
+        check(
+            kc_recovered["aggregate"] == "ready"
+            and kc_recovered["components"]["openbao"]["sealed"] is False
+            and json.loads((unseal_dir / "instance.json").read_text())["cluster_id"] == cluster_before,
+            "Keycloak recovers independently without resealing OpenBao or changing Raft cluster identity",
+        )
     finally:
         subprocess.run([sys.executable, "-B", str(ROOT / "scripts/securityctl.py"), "uninstall-quadlets"],
                        env=env, capture_output=True, timeout=60, check=False)
@@ -1391,6 +1585,39 @@ def lifecycle_acceptance(stack, keycloak_image=None):
                 expect_failure(bootstrap, "local state exists")
                 check(not empty_clients["operator"].json("/v1/sys/health", 501)["initialized"],
                       "Lifecycle never reinitializes missing storage with existing state")
+
+            # Verify scoped workload secret_paths validation rejects wildcards, traversal, and cross-role overlap
+            good_wl = stack.directory / "wl-good.json"
+            jsonfile(good_wl, {"workloads": [
+                {"name": "backend-provider-reader", "uri_san": "spiffe://security.example.internal/workload/backend",
+                 "ca_file": str(ca), "secret_paths": ["providers/p1", "providers/p2"]},
+                {"name": "frontend", "uri_san": "spiffe://security.example.internal/workload/frontend",
+                 "ca_file": str(ca), "secret_paths": ["frontend-meta"]},
+            ]})
+            with patch.dict(os.environ, {"SECURITY_VAULT_WORKLOADS": str(good_wl)}):
+                parsed_wl = securityctl.configured_workloads()
+                assert parsed_wl[0][0]["secret_paths"] == ["providers/p1", "providers/p2"]
+            for bad_name, bad_payload in (
+                ("wl-wild.json", {"workloads": [
+                    {"name": "backend", "uri_san": "spiffe://security.example.internal/workload/backend",
+                     "ca_file": str(ca), "secret_paths": ["providers/*"]},
+                ]}),
+                ("wl-trav.json", {"workloads": [
+                    {"name": "backend", "uri_san": "spiffe://security.example.internal/workload/backend",
+                     "ca_file": str(ca), "secret_paths": ["../escape"]},
+                ]}),
+                ("wl-overlap.json", {"workloads": [
+                    {"name": "backend", "uri_san": "spiffe://security.example.internal/workload/backend",
+                     "ca_file": str(ca), "secret_paths": ["providers/shared"]},
+                    {"name": "frontend", "uri_san": "spiffe://security.example.internal/workload/frontend",
+                     "ca_file": str(ca), "secret_paths": ["providers/shared"]},
+                ]}),
+            ):
+                bad_path = stack.directory / bad_name
+                jsonfile(bad_path, bad_payload)
+                with patch.dict(os.environ, {"SECURITY_VAULT_WORKLOADS": str(bad_path)}):
+                    expect_failure(securityctl.configured_workloads, "secret_paths")
+            check(True, "Workload secret_paths validation enforces exact non-overlapping paths without wildcards or traversal")
         if keycloak_image:
             quadlet_dir = stack.directory / "quadlet-live"
             quadlet_dir.mkdir(mode=0o700)

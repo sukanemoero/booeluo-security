@@ -68,12 +68,28 @@ For managed OpenBao TLS, place `deploy/openbao/bao-pki.hcl` and
 
 Copy [workloads.json.example](../deploy/pki/workloads.json.example) to a
 protected file and set `SECURITY_VAULT_WORKLOADS`. Each role pins an exact
-SPIFFE URI SAN and CA bundle (1 to 8 unexpired `CA:TRUE` certificates, supporting
-CA rotation overlap bundles). OpenBao grants each role read-only access to its
-own `kv/data/<name>` path only; Core and Frontend roles must never be granted
-access to AI provider secret paths.
+SPIFFE URI SAN, CA bundle (1 to 8 unexpired `CA:TRUE` certificates, supporting
+CA rotation overlap bundles), and an optional list of exact relative KV v2
+`secret_paths` (for example `["providers/backend_provider_v1"]`, defaulting to
+`[name]` when omitted). Wildcards, traversal segments, and overlapping
+`secret_paths` across distinct workload roles are rejected fail-closed. OpenBao
+grants each role read-only access to its own `kv/data/<path>` entries only;
+Core and Frontend roles must never be granted access to AI provider secret
+paths.
 
-## External file
+## External file and main mesh PKI integration
+
+Use `--pki-mode external-file` when Main `booeluo` or an external enterprise PKI
+supplies server and workload certificates. Security never duplicates Main's mesh
+CA ownership or renders `step-ca` in external modes (passing `--ca-*` flags in
+external modes fails closed). Keep trust domains strictly separated:
+
+| Trust domain | Owner | Consumed by Security |
+| --- | --- | --- |
+| Public HTTPS ingress | Main `booeluo` (Caddy) | Not owned by Security. |
+| Mesh workload mTLS | Main `booeluo` (Kuma/Envoy, pending qualification) | Never merged into OpenBao auth CA or OIDC signing keys. |
+| Application / workload mTLS | Security (`standalone` step-ca or `external-file` CA bundle) | OpenBao `transport-ca.crt` + `SECURITY_VAULT_WORKLOADS`; Keycloak `workload-truststore.p12`. |
+| OIDC JWT signing | Security (Keycloak JWKS, RS256) | Dedicated realm signing keys; never shared with X.509 CAs. |
 
 Stage `ca.crt`, `server.crt`, and `server.key` (or `client.crt` and `client.key`)
 on tmpfs and activate:
@@ -83,16 +99,24 @@ python3 -B scripts/pki.py activate --source "$SOURCE" \
   --destination "$VAULT_RUNTIME" --kind server --identity 127.0.0.1
 ```
 
-Render with `--pki-mode external-file` (omitting all local-CA flags; passing CA
-flags in external modes is rejected). To activate a rotated OpenBao server leaf
-from a trusted CA without restarting OpenBao:
+Server certificates may carry both DNS and IP SANs (for example
+`DNS:security-openbao,IP:127.0.0.1` so platform-network peers and loopback
+lifecycle probes both verify the exact SAN); wildcard DNS SANs and URI-mixed
+server leaves are rejected. Client certificates require an exact single SPIFFE
+URI SAN and `clientAuth` EKU.
+
+Render with `--pki-mode external-file` (omitting all local-CA flags) and
+optional `--platform-network <internal-net> --keycloak-alias <dns>
+--vault-alias <dns>`. `render-quadlets.py` validates `transport-ca.crt` as a
+1–8 cert unexpired CA bundle before emitting units. To activate a rotated
+OpenBao server leaf from a trusted CA without restarting OpenBao:
 
 ```sh
 python3 -B scripts/pki.py reload-openbao --destination "$VAULT_RUNTIME" \
   --identity 127.0.0.1 --container "systemd-${SECURITY_INSTANCE:-security}-openbao"
 ```
 
-### CA rotation trust overlap
+### CA rotation trust overlap (OpenBao and Keycloak)
 
 To rotate an issuing CA without downtime:
 
@@ -100,21 +124,57 @@ To rotate an issuing CA without downtime:
    (`ca-overlap.crt`). Both `scripts/pki.py` and `scripts/securityctl.py`
    validate multi-CA bundles (rejecting expired certs, non-CA certs, and private
    keys).
-2. Stage `ca-overlap.crt` into `transport-ca.crt` and workload role trust, then
-   restart and unseal OpenBao. Fresh mTLS handshakes succeed for certificates
-   from both old and new issuers during the overlap window.
-3. Reissue server and workload leaves under the new CA and verify fresh
-   handshakes.
-4. Remove the old CA from `transport-ca.crt` and role trust, restart and unseal
-   OpenBao, and verify old-CA leaves are rejected.
+2. **OpenBao:** Stage `ca-overlap.crt` into `transport-ca.crt` and workload role
+   trust, restart and unseal OpenBao. Fresh mTLS handshakes succeed for
+   certificates from both old and new issuers during the overlap window.
+3. **Keycloak (`client-x509` execution delegation):** Build or rotate
+   `workload-truststore.p12` atomically on tmpfs without exposing passwords on
+   command-line arguments (`-storepass:file`):
 
-## External SPIFFE
+   ```sh
+   python3 -B scripts/pki.py build-truststore \
+     --ca-bundle "$CA_OVERLAP" \
+     --destination "$AUTH_RUNTIME/workload-truststore.p12" \
+     --password-file "$AUTH_RUNTIME/truststore.pw"
+   ```
+
+   Restart Keycloak so both old-CA and new-CA workload certificates succeed
+   during overlap.
+4. Reissue server and workload leaves under the new CA and verify fresh
+   handshakes.
+5. Remove the old CA from `transport-ca.crt`, OpenBao role trust, and
+   `workload-truststore.p12` (via `build-truststore` with the new CA only),
+   restart affected services, and verify old-CA leaves are rejected.
+
+## Native TLS vs explicit proxy integration
+
+Security retains explicit native TLS (`SECURITY_TRANSPORT_MODE=native_tls`) as
+its default and ignores ambient `HTTP_PROXY`/`HTTPS_PROXY` variables. To test or
+integrate with a Main-owned loopback egress proxy (such as a future Kuma/Envoy
+explicit proxy listener), set `SECURITY_TRANSPORT_MODE=explicit_proxy` and
+`SECURITY_EXPLICIT_PROXY_URL=http://127.0.0.1:<port>`. Security tunnels
+end-to-end verified TLS/mTLS over HTTP CONNECT and **fails closed with zero
+automatic direct bypass** if the proxy is unavailable. Loopback CONNECT proxy
+testing verifies Security's client isolation only and is **not** Kuma/Envoy or
+cross-user mesh qualification.
+
+## External SPIFFE and cross-user rootless limitations
 
 Use `--pki-mode external-spiffe --spiffe-socket "$SPIRE_SOCKET" --spiffe-output "$WORK_RUNTIME"`.
 Validate written files with `pki.py validate --spiffe --kind client` before use.
-Live SPIRE Agent/Server attestation and SVID renewal remain **unqualified**
-(blocked until a real rootless SPIRE Agent environment is provisioned); do not
-treat synthetic URI SAN tests as SPIRE interoperability.
+
+**Recorded limitations (not qualified here):**
+
+- **SPIRE/SPIFFE:** Live SPIRE Agent/Server attestation and SVID renewal remain
+  **blocked / unqualified** until a real rootless SPIRE Agent environment is
+  provisioned. The pinned `spiffe-helper` digest reports `0.11.0-dev-unk` and is
+  not qualified live. Synthetic SPIFFE URI SAN certificates issued by `step-ca`
+  or OpenSSL are fixtures, not SPIRE interoperability evidence.
+- **Cross-user Rootless Podman & mesh:** Separate unprivileged Linux accounts
+  have isolated Rootless Podman network namespaces and cannot automatically
+  share Podman bridges or DNS. Cross-user reachability, Kuma/Envoy rootless
+  sidecar feasibility, and firewall rules remain Main `booeluo` qualification
+  gates.
 
 ## Renewal and troubleshooting
 

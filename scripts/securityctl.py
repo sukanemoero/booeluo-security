@@ -35,8 +35,14 @@ ALLOWED_CONFIG_KEYS = frozenset({
     "SECURITY_GPG_HOME",
     "SECURITY_GPG_FINGERPRINT",
     "SECURITY_GPG_PUBLIC_KEY",
+    "SECURITY_GPG_PASSPHRASE_FILE",
+    "SECURITY_GPG_REQUIRE_TMPFS",
     "SECURITY_OIDC_ISSUER",
+    "SECURITY_OIDC_DISCOVERY_URL",
     "SECURITY_OIDC_CA",
+    "SECURITY_TRUST_CA",
+    "SECURITY_TRANSPORT_MODE",
+    "SECURITY_EXPLICIT_PROXY_URL",
     "SECURITY_KEYCLOAK_IMAGE",
     "SECURITY_CA_IMAGE",
     "SECURITY_TMPDIR",
@@ -44,7 +50,9 @@ ALLOWED_CONFIG_KEYS = frozenset({
     "SECURITY_READY_TIMEOUT",
     "SECURITY_CORE_SOURCE",
     "SECURITY_CORE_IMAGE",
+    "SECURITY_BACKEND_SOURCE",
 })
+SECRET_PATH_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}(?:/[a-zA-Z0-9_-]{1,64})*$")
 
 
 class Failure(RuntimeError):
@@ -204,24 +212,40 @@ class GPG:
                 "GPG home is missing (cold host restarts clear tmpfs); repopulate from an approved key provider"
             )
         self.home = protected_path(home_path, directory=True)
-        if run("findmnt", "--target", str(self.home), "--noheadings", "--output", "FSTYPE").strip() != b"tmpfs":
-            raise Failure("the GPG home must be on tmpfs")
+        if self.home == ROOT or ROOT in self.home.parents:
+            raise Failure("the GPG home must be outside the Git working tree")
+        if os.environ.get("SECURITY_GPG_REQUIRE_TMPFS", "").strip().lower() in {"1", "true", "yes"}:
+            if run("findmnt", "--target", str(self.home), "--noheadings", "--output", "FSTYPE").strip() != b"tmpfs":
+                raise Failure("the GPG home must be on tmpfs when SECURITY_GPG_REQUIRE_TMPFS is enabled")
+        raw_passphrase_file = os.environ.get("SECURITY_GPG_PASSPHRASE_FILE", "").strip()
+        if raw_passphrase_file:
+            pf = protected_path(raw_passphrase_file)
+            if pf == ROOT or ROOT in pf.parents:
+                raise Failure("SECURITY_GPG_PASSPHRASE_FILE must be outside the Git working tree")
+            self.passphrase_file = pf
+        else:
+            self.passphrase_file = None
         self.public = protected_path(os.environ["SECURITY_GPG_PUBLIC_KEY"]).read_bytes()
         fingerprint = os.environ["SECURITY_GPG_FINGERPRINT"].upper()
         if not re.fullmatch(r"[A-F0-9]{40}|[A-F0-9]{64}", fingerprint):
             raise Failure("configure an exact GPG recipient fingerprint")
         self.fingerprint = fingerprint
 
+    def _pinentry_args(self):
+        if self.passphrase_file is not None:
+            return ("--pinentry-mode", "loopback", "--passphrase-file", str(self.passphrase_file))
+        return ("--pinentry-mode", "error")
+
     def command(self, *args, data=b""):
         return run("gpg", "--homedir", str(self.home), "--batch", "--no-tty",
-                   "--pinentry-mode", "error", *args, data=data)
+                   *self._pinentry_args(), *args, data=data)
 
     def ensure_secret_key(self):
         proc = run_capture("gpg", "--homedir", str(self.home), "--batch", "--no-tty",
                            "--with-colons", "--list-secret-keys", self.fingerprint)
         if proc.returncode != 0 or b"sec:" not in proc.stdout:
             raise Failure(
-                "GPG secret key is not present in tmpfs GPG home; repopulate from an approved key provider"
+                "GPG secret key is not present in GPG home; repopulate from an approved key provider"
             )
 
     def preflight(self):
@@ -242,7 +266,7 @@ class GPG:
     def _decrypt_bytes(self, ciphertext):
         self.ensure_secret_key()
         proc = run_capture("gpg", "--homedir", str(self.home), "--batch", "--no-tty",
-                           "--pinentry-mode", "error", "--decrypt", data=ciphertext)
+                           *self._pinentry_args(), "--decrypt", data=ciphertext)
         if proc.returncode != 0:
             stderr = proc.stderr.decode("utf-8", errors="replace").lower()
             if any(marker in stderr for marker in ("pinentry", "passphrase", "operation cancelled", "inappropriate ioctl")):
@@ -262,25 +286,64 @@ class NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
-def local_https(origin):
+def https_url(origin, *, loopback_only=True, allow_path=True):
     target = parse.urlsplit(origin)
-    if (target.scheme != "https" or target.hostname not in {"localhost", "127.0.0.1", "::1"}
+    if (target.scheme != "https" or not target.hostname
             or target.username or target.password or target.query or target.fragment):
+        raise Failure("configure a valid HTTPS URL without credentials or query")
+    if loopback_only and target.hostname not in {"localhost", "127.0.0.1", "::1"}:
         raise Failure("configure a loopback HTTPS URL")
+    if not allow_path and target.path not in ("", "/"):
+        raise Failure("OpenBao URL must not include a path")
     return origin.rstrip("/")
+
+
+def local_https(origin):
+    return https_url(origin, loopback_only=True, allow_path=True)
+
+
+def transport_config():
+    mode = os.getenv("SECURITY_TRANSPORT_MODE", "native_tls")
+    proxy = os.getenv("SECURITY_EXPLICIT_PROXY_URL", "").strip()
+    if mode == "native_tls":
+        if proxy:
+            raise Failure("SECURITY_EXPLICIT_PROXY_URL is forbidden in native_tls mode")
+        return mode, None
+    if mode != "explicit_proxy":
+        raise Failure("SECURITY_TRANSPORT_MODE must be native_tls or explicit_proxy")
+    if not proxy:
+        raise Failure("SECURITY_EXPLICIT_PROXY_URL is required in explicit_proxy mode")
+    target = parse.urlsplit(proxy)
+    if (target.scheme != "http" or target.hostname not in {"localhost", "127.0.0.1", "::1"}
+            or not target.port or target.username or target.password
+            or target.path not in ("", "/") or target.query or target.fragment):
+        raise Failure(
+            "SECURITY_EXPLICIT_PROXY_URL must be a loopback http://host:port CONNECT tunnel endpoint"
+        )
+    host = f"[{target.hostname}]" if ":" in target.hostname else target.hostname
+    return mode, f"http://{host}:{target.port}"
+
+
+def build_https_opener(context):
+    _, proxy = transport_config()
+    proxies = {"https": proxy} if proxy else {}
+    return request.build_opener(request.ProxyHandler(proxies), request.HTTPSHandler(context=context), NoRedirect())
 
 
 class Vault:
     def __init__(self):
-        self.origin = local_https(os.getenv("SECURITY_VAULT_URL", "https://127.0.0.1:18200"))
-        if parse.urlsplit(self.origin).path:
-            raise Failure("OpenBao URL must not include a path")
+        mode, _ = transport_config()
+        self.origin = https_url(
+            os.getenv("SECURITY_VAULT_URL", "https://127.0.0.1:18200"),
+            loopback_only=(mode == "native_tls"),
+            allow_path=False,
+        )
         ca = protected_path(os.environ["SECURITY_VAULT_CA"])
         self.cert = protected_path(os.environ["SECURITY_VAULT_OPERATOR_CERT"])
         key = protected_path(os.environ["SECURITY_VAULT_OPERATOR_KEY"])
         context = ssl.create_default_context(cafile=str(ca))
         context.load_cert_chain(self.cert, key)
-        self.http = request.build_opener(request.ProxyHandler({}), request.HTTPSHandler(context=context), NoRedirect())
+        self.http = build_https_opener(context)
 
     def api(self, path, body=None, token=None, expected=(200,), timeout=8):
         payload = json.dumps(body).encode() if body is not None else None
@@ -311,8 +374,14 @@ class Vault:
         }, root, (204,))
         for workload, certificate in workloads:
             name = workload["name"]
+            secret_paths = workload.get("secret_paths") or [name]
+            read_rules = "\n".join(
+                f'path "kv/data/{secret_path}" {{ capabilities = ["read"] }}'
+                for secret_path in secret_paths
+            )
             self.api(f"/v1/sys/policies/acl/workload-{name}", {
-                "policy": f'path "kv/data/{name}" {{ capabilities = ["read"] }}\n'
+                "policy": read_rules + "\n"
+                          'path "auth/token/lookup-self" { capabilities = ["read"] }\n'
                           'path "auth/token/renew-self" { capabilities = ["update"] }\n'
                           'path "auth/token/revoke-self" { capabilities = ["update"] }',
             }, root, (204,))
@@ -324,9 +393,11 @@ class Vault:
             }, root, (204,))
         operator_policy = (ROOT / "deploy/openbao/policies/operator.hcl").read_text()
         for workload, _ in workloads:
-            name = workload["name"]
-            operator_policy += f'\npath "kv/data/{name}" {{ capabilities = ["create", "update"] }}\n'
-            operator_policy += f'path "kv/metadata/{name}" {{ capabilities = ["read"] }}\n'
+            secret_paths = workload.get("secret_paths") or [workload["name"]]
+            for secret_path in secret_paths:
+                operator_policy += f'\npath "kv/data/{secret_path}" {{ capabilities = ["create", "update"] }}\n'
+                operator_policy += f'path "kv/delete/{secret_path}" {{ capabilities = ["update"] }}\n'
+                operator_policy += f'path "kv/metadata/{secret_path}" {{ capabilities = ["read"] }}\n'
         self.api("/v1/sys/policies/acl/security-operator", {"policy": operator_policy}, root, (204,))
         self.api("/v1/auth/cert/certs/security-operator", {
             "certificate": self.cert.read_text(), "token_policies": ["security-operator"],
@@ -389,9 +460,10 @@ def configured_workloads():
     workloads = []
     names = {"security-operator", "backend-example"}
     identities = set()
+    claimed_paths = set()
     for item in records:
         if not isinstance(item, dict) or not {"name", "uri_san", "ca_file"} <= set(item) <= {
-                "name", "uri_san", "ca_file", "token_ttl", "token_max_ttl"}:
+                "name", "uri_san", "ca_file", "token_ttl", "token_max_ttl", "secret_paths"}:
             raise Failure("invalid workload record")
         name, identity = item["name"], item["uri_san"]
         if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", name) or name in names:
@@ -402,12 +474,31 @@ def configured_workloads():
         ttl, maximum = item.get("token_ttl", 900), item.get("token_max_ttl", 1800)
         if type(ttl) is not int or type(maximum) is not int or not 1 <= ttl <= maximum <= 3600:
             raise Failure("workload token TTL must be bounded to at most one hour")
+        raw_paths = item.get("secret_paths")
+        if raw_paths is None:
+            secret_paths = [name]
+        else:
+            if not isinstance(raw_paths, list) or not 1 <= len(raw_paths) <= 64:
+                raise Failure("workload secret_paths must be a list of 1 to 64 exact KV paths")
+            secret_paths = []
+            for secret_path in raw_paths:
+                if (not isinstance(secret_path, str) or not SECRET_PATH_RE.fullmatch(secret_path)
+                        or secret_path in secret_paths):
+                    raise Failure("workload secret_paths must contain unique, exact relative KV paths without wildcards")
+                secret_paths.append(secret_path)
+        for secret_path in secret_paths:
+            if secret_path in claimed_paths:
+                raise Failure("workload secret_paths must not overlap across distinct workload roles")
+            claimed_paths.add(secret_path)
         ca = protected_path(item["ca_file"])
         pem = ca.read_text()
         validate_ca_bundle(pem)
         names.add(name)
         identities.add(identity)
-        workloads.append((item | {"token_ttl": ttl, "token_max_ttl": maximum}, pem))
+        record = item | {"token_ttl": ttl, "token_max_ttl": maximum}
+        if raw_paths is not None:
+            record["secret_paths"] = secret_paths
+        workloads.append((record, pem))
     return workloads
 
 
@@ -482,18 +573,32 @@ def wait_for(probe, label):
 
 
 def oidc_ready():
-    issuer = local_https(os.getenv("SECURITY_OIDC_ISSUER", "https://localhost:18443/realms/booeluo"))
+    mode, _ = transport_config()
+    discovery_override = os.getenv("SECURITY_OIDC_DISCOVERY_URL", "").strip()
+    issuer = https_url(
+        os.getenv("SECURITY_OIDC_ISSUER", "https://localhost:18443/realms/booeluo"),
+        loopback_only=(mode == "native_tls" and not discovery_override),
+        allow_path=True,
+    )
+    discovery_base = (
+        https_url(discovery_override, loopback_only=(mode == "native_tls"), allow_path=True)
+        if discovery_override else issuer
+    )
     ca = protected_path(os.environ["SECURITY_OIDC_CA"])
     context = ssl.create_default_context(cafile=str(ca))
-    client = request.build_opener(request.ProxyHandler({}), request.HTTPSHandler(context=context), NoRedirect())
-    with client.open(issuer + "/.well-known/openid-configuration", timeout=5) as response:
+    client = build_https_opener(context)
+    with client.open(discovery_base + "/.well-known/openid-configuration", timeout=5) as response:
         discovery = json.loads(response.read(65537))
     if discovery.get("issuer") != issuer:
         raise Failure("Keycloak discovery issuer mismatch")
     jwks_uri = discovery.get("jwks_uri")
     if not isinstance(jwks_uri, str) or not jwks_uri.startswith(issuer + "/"):
         raise Failure("Keycloak discovery jwks_uri mismatch")
-    with client.open(jwks_uri, timeout=5) as response:
+    jwks_fetch_url = (
+        discovery_base + jwks_uri.removeprefix(issuer)
+        if discovery_override else jwks_uri
+    )
+    with client.open(jwks_fetch_url, timeout=5) as response:
         keys = json.loads(response.read(65537)).get("keys", [])
     rs256_keys = [key for key in keys if key.get("kty") == "RSA" and key.get("use") == "sig"
                   and key.get("alg") in (None, "RS256")]
@@ -722,6 +827,7 @@ def run_tests():
 
     core_source = os.getenv("SECURITY_CORE_SOURCE")
     core_image = os.getenv("SECURITY_CORE_IMAGE")
+    core_id = None
     if core_source and core_image:
         core_id = run("podman", "image", "inspect", "--format", "{{.Id}}", core_image).decode().strip()
         print("=== Running Core interoperability acceptance ===", flush=True)
@@ -733,41 +839,115 @@ def run_tests():
         if proc.returncode != 0:
             raise Failure(f"Core interoperability acceptance failed with exit code {proc.returncode}")
 
+    backend_source = os.getenv("SECURITY_BACKEND_SOURCE")
+    if backend_source:
+        backend_argv = [
+            sys.executable, "-B", str(ROOT / "tests/backend_acceptance.py"),
+            "--tmpdir", str(tmpdir), "--backend-source", backend_source,
+            "--keycloak-image", kc_id,
+        ]
+        if core_source and core_id:
+            backend_argv += ["--core-source", core_source, "--core-image", core_id]
+        print("=== Running Backend peer interoperability acceptance ===", flush=True)
+        proc = subprocess.run(backend_argv, check=False)
+        if proc.returncode != 0:
+            raise Failure(f"Backend peer interoperability acceptance failed with exit code {proc.returncode}")
 
-def report_status(instance, components):
+
+def report_status(instance, components, *, as_json=False):
+    mode, _ = transport_config()
     by_name = dict(components)
     aggregate = True
+    payload = {
+        "schema_version": 1,
+        "instance": instance,
+        "transport_mode": mode,
+        "components": {},
+    }
+    lines = []
     if "openbao" in by_name:
-        svc = unit_state(by_name["openbao"])
+        unit = by_name["openbao"]
+        svc = unit_state(unit)
+        live = svc == "active"
         try:
             health = Vault().health()
             ready = health["initialized"] and not health["sealed"]
-            print(f"OpenBao: unit={svc} initialized={health['initialized']} sealed={health['sealed']} "
-                  f"ready={'yes' if ready else 'no'}")
+            lines.append(
+                f"OpenBao: unit={svc} liveness={'up' if live else 'down'} "
+                f"initialized={health['initialized']} sealed={health['sealed']} "
+                f"capability={'ready' if ready else 'unavailable'} ready={'yes' if ready else 'no'}"
+            )
+            payload["components"]["openbao"] = {
+                "unit": unit, "unit_state": svc, "liveness": "up" if live else "down",
+                "initialized": bool(health["initialized"]), "sealed": bool(health["sealed"]),
+                "capabilities": {"secrets": "ready" if ready else "unavailable"},
+                "ready": bool(ready),
+            }
             aggregate = aggregate and ready
         except (Failure, OSError, ValueError, KeyError):
-            print(f"OpenBao: unit={svc} ready=no (listener unavailable)")
+            lines.append(
+                f"OpenBao: unit={svc} liveness={'up' if live else 'down'} "
+                f"capability=unavailable ready=no (listener unavailable)"
+            )
+            payload["components"]["openbao"] = {
+                "unit": unit, "unit_state": svc, "liveness": "up" if live else "down",
+                "initialized": None, "sealed": None,
+                "capabilities": {"secrets": "unavailable"},
+                "ready": False,
+            }
             aggregate = False
     if "db" in by_name:
-        svc = unit_state(by_name["db"])
+        unit = by_name["db"]
+        svc = unit_state(unit)
         ready = svc == "active"
-        print(f"IdentityDB: unit={svc} ready={'yes' if ready else 'no'}")
+        lines.append(f"IdentityDB: unit={svc} liveness={'up' if ready else 'down'} ready={'yes' if ready else 'no'}")
+        payload["components"]["db"] = {
+            "unit": unit, "unit_state": svc, "liveness": "up" if ready else "down", "ready": ready,
+        }
         aggregate = aggregate and ready
     if "keycloak" in by_name:
-        svc = unit_state(by_name["keycloak"])
+        unit = by_name["keycloak"]
+        svc = unit_state(unit)
+        live = svc == "active"
         try:
             key_count = oidc_ready()
-            print(f"Keycloak: unit={svc} discovery=ready jwks_rs256_keys={key_count} ready=yes")
+            lines.append(
+                f"Keycloak: unit={svc} liveness={'up' if live else 'down'} "
+                f"discovery=ready jwks_rs256_keys={key_count} capability=ready ready=yes"
+            )
+            payload["components"]["keycloak"] = {
+                "unit": unit, "unit_state": svc, "liveness": "up" if live else "down",
+                "discovery": "ready", "jwks_rs256_keys": key_count,
+                "capabilities": {"oidc": "ready"}, "ready": True,
+            }
         except (Failure, OSError, ValueError, KeyError):
-            print(f"Keycloak: unit={svc} discovery=unavailable ready=no")
+            lines.append(
+                f"Keycloak: unit={svc} liveness={'up' if live else 'down'} "
+                f"discovery=unavailable capability=unavailable ready=no"
+            )
+            payload["components"]["keycloak"] = {
+                "unit": unit, "unit_state": svc, "liveness": "up" if live else "down",
+                "discovery": "unavailable", "jwks_rs256_keys": 0,
+                "capabilities": {"oidc": "unavailable"}, "ready": False,
+            }
             aggregate = False
     for extra, label in (("step-ca", "StepCA"), ("spiffe", "SpiffeHelper")):
         if extra in by_name:
-            svc = unit_state(by_name[extra])
+            unit = by_name[extra]
+            svc = unit_state(unit)
             ready = svc == "active"
-            print(f"{label}: unit={svc} ready={'yes' if ready else 'no'}")
+            lines.append(f"{label}: unit={svc} liveness={'up' if ready else 'down'} ready={'yes' if ready else 'no'}")
+            payload["components"][extra] = {
+                "unit": unit, "unit_state": svc, "liveness": "up" if ready else "down", "ready": ready,
+            }
             aggregate = aggregate and ready
-    print(f"Aggregate: {'ready' if aggregate else 'degraded'}")
+    payload["aggregate"] = "ready" if aggregate else "degraded"
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        lines.append(f"Transport: {mode}")
+        lines.append(f"Aggregate: {'ready' if aggregate else 'degraded'}")
+        print("\n".join(lines))
     return 0 if aggregate else 1
 
 
@@ -785,15 +965,54 @@ def show_logs(instance, components):
     return proc.returncode
 
 
+def export_trust(output_path=None):
+    ca_source = os.getenv("SECURITY_TRUST_CA") or os.getenv("SECURITY_OIDC_CA") or os.getenv("SECURITY_VAULT_CA")
+    if not ca_source:
+        raise Failure("configure SECURITY_TRUST_CA, SECURITY_OIDC_CA, or SECURITY_VAULT_CA before export-trust")
+    source_path = Path(ca_source)
+    if not source_path.is_file() or source_path.is_symlink():
+        raise Failure("trust CA source must be a regular file")
+    pem = source_path.read_text(encoding="utf-8")
+    validate_ca_bundle(pem)
+    exported = str(source_path)
+    if output_path:
+        dest = Path(output_path)
+        if dest == ROOT or ROOT in dest.resolve(strict=False).parents:
+            raise Failure("export-trust output must be outside the Git working tree")
+        dest.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        tmp = dest.parent / f".ca-export-{secrets.token_hex(6)}"
+        with tmp.open("x", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o644)
+            handle.write(pem)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, dest)
+        exported = str(dest)
+    issuer = os.getenv("SECURITY_OIDC_ISSUER", "https://localhost:18443/realms/booeluo")
+    vault_url = os.getenv("SECURITY_VAULT_URL", "https://127.0.0.1:18200")
+    print(json.dumps({
+        "ca_bundle": exported,
+        "oidc_issuer": issuer,
+        "openbao_url": vault_url,
+        "spiffe_identities": {
+            "backend": "spiffe://security.example.internal/workload/backend",
+            "core": "spiffe://security.example.internal/workload/core",
+            "frontend": "spiffe://security.example.internal/workload/frontend",
+        },
+    }, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
         choices=["build", "up", "down", "restart", "status", "logs", "test", "unseal",
-                 "install-quadlets", "uninstall-quadlets"],
+                 "install-quadlets", "uninstall-quadlets", "export-trust"],
     )
     parser.add_argument("--from", dest="source_dir", help="rendered Quadlet directory for install-quadlets")
+    parser.add_argument("--output", dest="output_path", help="destination file for export-trust")
     parser.add_argument("--instance", help="Security instance name (defaults to SECURITY_INSTANCE or security)")
+    parser.add_argument("--json", action="store_true", help="emit machine-readable JSON for status")
     args = parser.parse_args()
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -805,6 +1024,9 @@ def main():
             return 0
         if args.action == "test":
             run_tests()
+            return 0
+        if args.action == "export-trust":
+            export_trust(args.output_path)
             return 0
         verify_rootless()
         if args.action == "install-quadlets":
@@ -821,7 +1043,7 @@ def main():
         if args.action == "logs":
             return show_logs(instance, components)
         if args.action == "status":
-            return report_status(instance, components)
+            return report_status(instance, components, as_json=args.json)
 
         directory = data_root()
         with locked(directory):
