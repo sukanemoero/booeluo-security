@@ -37,6 +37,43 @@ def private(directory, name):
     return path
 
 
+def expire_leaf(path, ca):
+    """Reissue the fixture CSR with its original TLS extensions and past dates."""
+    cert = path.with_suffix(".crt")
+    root = ca.with_suffix(".crt")
+    with tempfile.TemporaryDirectory(prefix="expired-issuer-", dir=path.parent) as state:
+        directory = Path(state)
+        write(directory / "index", "")
+        write(directory / "serial", secrets.token_hex(16) + "\n")
+        config = directory / "ca.cnf"
+        write(config, f"""[ca]
+default_ca = fixture
+[fixture]
+database = {directory / 'index'}
+serial = {directory / 'serial'}
+new_certs_dir = {directory}
+default_md = sha256
+policy = fixture_subject
+[fixture_subject]
+commonName = supplied
+""")
+        command("openssl", "ca", "-batch", "-notext", "-config", str(config),
+                "-cert", str(root), "-keyfile", str(ca.with_suffix(".key")),
+                "-in", str(path.with_suffix(".csr")), "-extfile", str(path.with_suffix(".ext")),
+                "-startdate", "20200101000000Z", "-enddate", "20200102000000Z", "-out", str(cert))
+        cert.chmod(0o600)
+    # Validate the signature/chain separately so the negative case cannot pass
+    # simply because the fixture was signed by the wrong CA.
+    command("openssl", "verify", "-no_check_time", "-CAfile", str(root), str(cert))
+    try:
+        command("openssl", "verify", "-CAfile", str(root), str(cert))
+    except RuntimeError as error:
+        if "certificate has expired" not in str(error):
+            raise
+    else:
+        raise AssertionError("expired fixture unexpectedly passed OpenSSL verification")
+
+
 def openbao(stack, vault, listener_ca, server_port, instance="vault"):
     state = private(stack.directory, instance + "-data")
     url = f"https://127.0.0.1:{server_port}"
@@ -237,10 +274,7 @@ def ca_rotation_overlap(stack):
     # Live TLS handshake rejects expired client certificate from the trusted CA
     expired_worker = private(stack.directory, "overlap-worker-expired")
     leaf(expired_worker / "client", "worker-expired", ca_new, "clientAuth", f"URI:{ACTOR}")
-    command("openssl", "x509", "-req", "-in", str(expired_worker / "client.csr"),
-            "-CA", str(ca_new.with_suffix(".crt")), "-CAkey", str(ca_new.with_suffix(".key")),
-            "-set_serial", "0x55aa77", "-not_before", "20200101000000Z", "-not_after", "20200102000000Z",
-            "-extfile", str(expired_worker / "client.ext"), "-out", str(expired_worker / "client.crt"))
+    expire_leaf(expired_worker / "client", ca_new)
     rejected(lambda: http_client(url, new_root, expired_worker).json("/v1/auth/cert/login", data={"name": "overlap-worker"}))
     check(True, "Retiring old CA rejects old-CA certificates and live mTLS rejects expired client certificates")
 
@@ -425,10 +459,7 @@ def exercise(directory, ca_image, keycloak_image):
         check(pki.current_generation(active) == previous, "External file rejects missing, wrong SAN and mismatched keys")
         external_reload(stack, external, active, ext)
         ca_rotation_overlap(stack)
-        command("openssl", "x509", "-req", "-in", str(external / "server.csr"),
-                "-CA", str(ext.with_suffix(".crt")), "-CAkey", str(ext.with_suffix(".key")),
-                "-set_serial", "808070", "-not_before", "20200101000000Z", "-not_after", "20200102000000Z", "-extfile", str(external / "server.ext"),
-                "-out", str(external / "server.crt"))
+        expire_leaf(external / "server", ext)
         rejected(lambda: pki.activate(external, active, "server", "127.0.0.1"))
         check(True, "Expired external certificate fails activation")
 
