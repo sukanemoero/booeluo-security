@@ -1,9 +1,9 @@
 name: Security rootless acceptance
 on:
   push:
-    branches: [dev, 'integration/*']
+    branches: [dev, main, 'integration/*']
   pull_request:
-    branches: [dev, 'integration/*']
+    branches: [dev, main, 'integration/*']
   workflow_dispatch:
 permissions:
   contents: read
@@ -42,3 +42,10 @@ jobs:
         run: make build
       - name: Security and PKI acceptance
         run: SECURITY_TMPDIR="$XDG_RUNTIME_DIR" make test
+      - name: Safe rootless diagnostics
+        if: failure()
+        run: |
+          podman version
+          podman ps -a
+          podman network ls
+          podman volume ls
