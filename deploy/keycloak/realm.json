@@ -88,6 +88,24 @@
       "priority": 50
     }
   ],
+  "roles": {
+    "realm": [
+      {
+        "name": "backend-admin",
+        "description": "Permits Backend administrative scopes in access tokens"
+      }
+    ]
+  },
+  "scopeMappings": [
+    {
+      "clientScope": "backend.jobs.admin",
+      "roles": ["backend-admin"]
+    },
+    {
+      "clientScope": "backend.admin",
+      "roles": ["backend-admin"]
+    }
+  ],
   "browserFlow": "booeluo-browser",
   "authenticationFlows": [
     {
@@ -412,6 +430,15 @@
       }
     },
     {
+      "name": "backend.jobs.admin",
+      "description": "Administer Backend jobs; issued only to users holding the backend-admin realm role",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true"
+      }
+    },
+    {
       "name": "backend.admin",
       "description": "Perform Backend administrative operations",
       "protocol": "openid-connect",
@@ -582,6 +609,7 @@
         "backend-api-audience",
         "backend.jobs.read",
         "backend.jobs.write",
+        "backend.jobs.admin",
         "backend.admin"
       ],
       "redirectUris": [

@@ -373,6 +373,8 @@ class Stack:
         admin_password = secrets.token_urlsafe(32)
         api_secret = secrets.token_urlsafe(32)
         rs_secret = secrets.token_urlsafe(32)
+        gateway_secret = secrets.token_urlsafe(32)
+        ops_password = secrets.token_urlsafe(32)
         realm = json.loads((ROOT / "deploy/keycloak/realm.json").read_text())
         for client in realm["clients"]:
             if client["clientId"] == "core-browser":
@@ -386,6 +388,8 @@ class Stack:
                     client["attributes"]["backchannel.logout.url"] = bcl_url
             elif client["clientId"] == "core-api":
                 client["secret"] = rs_secret
+            elif client["clientId"] == "frontend-gateway":
+                client["secret"] = gateway_secret
         realm["users"] = [
             {"id": "dbed48ce-ec4d-4ddb-8b22-51f46c638c6d",
              "username": "fixture-user", "enabled": True,
@@ -396,6 +400,10 @@ class Stack:
              "firstName": "MFA", "lastName": "User", "email": "mfa@example.invalid",
              "emailVerified": True, "requiredActions": ["CONFIGURE_TOTP"],
              "credentials": [{"type": "password", "value": mfa_password}]},
+            {"username": "ops-user", "enabled": True,
+             "firstName": "Ops", "lastName": "User", "email": "ops@example.invalid",
+             "emailVerified": True, "realmRoles": ["backend-admin"],
+             "credentials": [{"type": "password", "value": ops_password}]},
         ]
         jsonfile(auth / "import/booeluo-realm.json", realm)
         config = (ROOT / "deploy/keycloak/keycloak.conf.example").read_text()
@@ -417,6 +425,7 @@ class Stack:
         self.identity_meta = {
             "api_callback": api_callback, "api_secret": api_secret, "rs_secret": rs_secret,
             "mfa_password": mfa_password, "admin_password": admin_password,
+            "gateway_secret": gateway_secret, "ops_password": ops_password,
         }
         dbname = self.start("db", network, "--network-alias", "security-db",
                             "--env", "POSTGRES_PASSWORD_FILE=/run/security/bootstrap-password",
@@ -797,6 +806,52 @@ def identity_acceptance(stack):
         and req_actions.get("CONFIGURE_RECOVERY_AUTHN_CODES"),
         "Realm enforces WebAuthn/passkey user verification, TOTP policy, and recovery required actions",
     )
+
+    # Frontend BFF two-step login: a Core token, then a silent (prompt=none) Backend token.
+    # Backend authorizes administration from the scope alone, so only backend-admin users may receive it.
+    gateway_callback = "https://127.0.0.1:18446/auth/callback"
+    gateway_auth = {"Authorization": "Basic " + base64.b64encode(
+        f"frontend-gateway:{stack.identity_meta['gateway_secret']}".encode()).decode()}
+    core_scopes = {"core.library.read", "core.library.write", "core.favorites.write",
+                   "core.registry.read", "core.registry.use", "core.uploads.write"}
+    job_scopes = {"backend.jobs.read", "backend.jobs.write"}
+    admin_scopes = {"backend.jobs.admin", "backend.admin"}
+
+    def gateway_token(session, scopes, credentials=None):
+        code_verifier = secrets.token_urlsafe(48)
+        query = {
+            "client_id": "frontend-gateway", "response_type": "code", "scope": " ".join(["openid", *sorted(scopes)]),
+            "redirect_uri": gateway_callback, "state": secrets.token_urlsafe(32), "nonce": secrets.token_urlsafe(32),
+            "code_challenge_method": "S256", "code_challenge": b64(hashlib.sha256(code_verifier.encode()).digest()),
+        } | ({} if credentials else {"prompt": "none"})
+        response, page = session.call(auth + "?" + parse.urlencode(query), (200, 302, 303))
+        if credentials and "Location" not in response:
+            login = FormParser()
+            login.feed(page.decode())
+            response, _ = session.call(login.forms["kc-form-login"]["action"], (302, 303), form=credentials)
+        result = parse.parse_qs(parse.urlsplit(response["Location"]).query)
+        if "code" not in result:
+            raise AssertionError(f"frontend-gateway authorization failed: {result.get('error')}")
+        issued = plain.json(token_url, headers=gateway_auth, form={
+            "grant_type": "authorization_code", "redirect_uri": gateway_callback,
+            "code": result["code"][0], "code_verifier": code_verifier,
+        })
+        header, token_claims = verify_jwt_signature(issued["access_token"], jwks, stack.directory)
+        assert header["typ"] == "at+jwt" and token_claims["client_id"] == "frontend-gateway"
+        assert token_claims["exp"] - token_claims["iat"] <= 300 and token_claims["jti"]
+        return token_claims["aud"], set(token_claims["scope"].split()) - {"openid"}
+
+    for username, secret, granted_admin in (
+        ("fixture-user", password, set()),
+        ("ops-user", stack.identity_meta["ops_password"], admin_scopes),
+    ):
+        session = HTTP(origin, tls_context(stack.auth_ca.with_suffix(".crt")), cookies=True)
+        audience, scopes = gateway_token(session, {"core-api-audience"} | core_scopes,
+                                         {"username": username, "password": secret})
+        assert audience == "core-api" and scopes == core_scopes, (audience, scopes)
+        audience, scopes = gateway_token(session, {"backend-api-audience"} | job_scopes | admin_scopes)
+        assert audience == "backend-api" and scopes == job_scopes | granted_admin, (username, audience, scopes)
+    check(True, "frontend-gateway obtains separate Core and Backend tokens; Backend admin scopes require backend-admin")
 
     # Unenrolled user cannot bypass acr_values=aal2; then enroll real TOTP via CONFIGURE_TOTP required action
     mfa_browser = HTTP(origin, tls_context(stack.auth_ca.with_suffix(".crt")), cookies=True)
@@ -1506,6 +1561,23 @@ def lifecycle_acceptance(stack, keycloak_image=None):
                                          "SECURITY_GPG_FINGERPRINT": locked_fpr}):
                 expect_failure(lambda: securityctl.GPG().preflight(), "requires interactive unlock")
             check(True, "Cold-restart GPG check reports missing tmpfs key-provider and locked passphrase keys explicitly")
+
+            # Strict tmpfs mode covers both the GPG home and the plaintext passphrase file.
+            passphrase = stack.directory / "gpg-passphrase-file"
+            write(passphrase, secrets.token_urlsafe(24))
+            real_run = securityctl.run
+            with patch.dict(os.environ, {"SECURITY_GPG_REQUIRE_TMPFS": "1",
+                                         "SECURITY_GPG_PASSPHRASE_FILE": str(passphrase)}):
+                assert securityctl.GPG().passphrase_file == passphrase
+                for persistent, expected in ((gpg_home, "GPG home must be on tmpfs"),
+                                             (passphrase, "passphrase file must be on tmpfs")):
+                    def on_disk(*argv, _path=str(persistent), **kwargs):
+                        if argv[0] == "findmnt" and _path in argv:
+                            return b"ext4\n"
+                        return real_run(*argv, **kwargs)
+                    with patch.object(securityctl, "run", on_disk):
+                        expect_failure(lambda: securityctl.GPG(), expected)
+            check(True, "Strict tmpfs mode rejects a persistent GPG home or passphrase file")
 
             output = command(sys.executable, "-B", str(ROOT / "scripts/securityctl.py"), "unseal")
             check("unsealed and instance verified" in output and
