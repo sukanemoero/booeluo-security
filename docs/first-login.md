@@ -37,6 +37,10 @@ sign-in, a Core operator must link the Keycloak identity to the intended
 native Core account and give that account its permissions. Matching usernames
 do not link accounts.
 
+To let a user administer Backend jobs, assign the `backend-admin` realm role
+under **Role mapping**. Without it, Security leaves `backend.jobs.admin` and
+`backend.admin` out of that user's tokens even when Frontend requests them.
+
 ## OpenBao: sign in with your operator certificate
 
 OpenBao uses a separate login. Its web UI is disabled in this deployment.

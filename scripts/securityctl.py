@@ -214,7 +214,8 @@ class GPG:
         self.home = protected_path(home_path, directory=True)
         if self.home == ROOT or ROOT in self.home.parents:
             raise Failure("the GPG home must be outside the Git working tree")
-        if os.environ.get("SECURITY_GPG_REQUIRE_TMPFS", "").strip().lower() in {"1", "true", "yes"}:
+        require_tmpfs = os.environ.get("SECURITY_GPG_REQUIRE_TMPFS", "").strip().lower() in {"1", "true", "yes"}
+        if require_tmpfs:
             if run("findmnt", "--target", str(self.home), "--noheadings", "--output", "FSTYPE").strip() != b"tmpfs":
                 raise Failure("the GPG home must be on tmpfs when SECURITY_GPG_REQUIRE_TMPFS is enabled")
         raw_passphrase_file = os.environ.get("SECURITY_GPG_PASSPHRASE_FILE", "").strip()
@@ -222,6 +223,9 @@ class GPG:
             pf = protected_path(raw_passphrase_file)
             if pf == ROOT or ROOT in pf.parents:
                 raise Failure("SECURITY_GPG_PASSPHRASE_FILE must be outside the Git working tree")
+            if require_tmpfs and run("findmnt", "--target", str(pf), "--noheadings", "--output",
+                                     "FSTYPE").strip() != b"tmpfs":
+                raise Failure("the GPG passphrase file must be on tmpfs when SECURITY_GPG_REQUIRE_TMPFS is enabled")
             self.passphrase_file = pf
         else:
             self.passphrase_file = None

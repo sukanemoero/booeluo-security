@@ -3,9 +3,10 @@ http-enabled=false
 https-certificate-file=/run/security/server.crt
 https-certificate-key-file=/run/security/server.key
 https-port=8443
-# Enable optional mTLS for workload client authentication (client-x509) without
-# requiring client certificates from browser SSO flows:
-# https-client-auth=request
+# The image is built with https-client-auth=request: browsers need no certificate,
+# but a peer that presents one is refused unless its CA is in this truststore.
+# Frontend and Backend present one by default, so enable these lines for them and
+# for workload client authentication (client-x509):
 # https-trust-store-file=/run/security/workload-truststore.p12
 # https-trust-store-password=REPLACE_WITH_TRUSTSTORE_PASSWORD
 # https-trust-store-type=PKCS12
