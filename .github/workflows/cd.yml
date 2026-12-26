@@ -99,25 +99,6 @@ jobs:
           name: digests
           path: digests.json
           if-no-files-found: error
-      - name: Notify distribution workflow
-        env:
-          GH_TOKEN: ${{ secrets.BOOELUO_DISPATCH_TOKEN }}
-        run: |
-          if [[ -z "$GH_TOKEN" ]]; then
-            echo "::notice::BOOELUO_DISPATCH_TOKEN is unset; skipping distribution dispatch."
-            exit 0
-          fi
-          if ! full_name=$(gh api repos/sukanemoero/booeluo --jq .full_name) ||
-             [[ "$full_name" != sukanemoero/booeluo ]]; then
-            echo "::notice::Distribution repository does not resolve to sukanemoero/booeluo; skipping dispatch."
-            exit 0
-          fi
-          ref_args=()
-          if [[ "$GITHUB_REF" == "refs/heads/dev" ]]; then
-            ref_args=(--ref dev)
-          fi
-          gh workflow run update-images-lock.yml --repo sukanemoero/booeluo "${ref_args[@]}" \
-            -f source_repository="$GITHUB_REPOSITORY" -f source_run_id="$GITHUB_RUN_ID"
       - name: Rootless Podman diagnostics
         if: failure()
         run: |
