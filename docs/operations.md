@@ -90,7 +90,7 @@ file referenced by `SECURITY_CONFIG` (parsed strictly without shell evaluation):
 | `SECURITY_VAULT_URL` | Default `https://127.0.0.1:18200` (loopback required in `native_tls`; HTTPS without path/credentials required in `explicit_proxy`). |
 | `SECURITY_VAULT_CA` | TLS CA PEM, mode `0600`. |
 | `SECURITY_VAULT_OPERATOR_CERT`, `SECURITY_VAULT_OPERATOR_KEY` | Authorized operator leaf/key on protected tmpfs. |
-| `SECURITY_VAULT_WORKLOADS` | Optional protected JSON defining OpenBao workload cert roles and exact non-overlapping `secret_paths` (no wildcards or traversal). |
+| `SECURITY_VAULT_WORKLOADS` | Optional protected JSON defining OpenBao workload cert roles, `access` (`read` default or `write_only`), and exact non-overlapping `secret_paths` (or single-segment `providers/+`, no `*` wildcards or traversal). |
 | `SECURITY_UNSEAL_DIR` | Defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/booeluo/security/openbao/unseal/`. Outside Git, `0700`, no symlinks. |
 | `SECURITY_GPG_HOME` | `0700` tmpfs directory containing the decryption key material. |
 | `SECURITY_GPG_FINGERPRINT`, `SECURITY_GPG_PUBLIC_KEY` | Exact recipient fingerprint and binary `gpg --export` (`0600`, single key). |

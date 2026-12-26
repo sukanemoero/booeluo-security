@@ -93,6 +93,10 @@
       {
         "name": "backend-admin",
         "description": "Permits Backend administrative scopes in access tokens"
+      },
+      {
+        "name": "platform-admin",
+        "description": "Permits Core account and group administration scopes in access tokens"
       }
     ]
   },
@@ -104,6 +108,10 @@
     {
       "clientScope": "backend.admin",
       "roles": ["backend-admin"]
+    },
+    {
+      "clientScope": "core.accounts.admin",
+      "roles": ["platform-admin"]
     }
   ],
   "browserFlow": "booeluo-browser",
@@ -389,6 +397,15 @@
       }
     },
     {
+      "name": "core.accounts.admin",
+      "description": "Manage Core accounts and groups; issued only to users holding the platform-admin realm role",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true"
+      }
+    },
+    {
       "name": "backend-api-audience",
       "description": "Exact single audience for Backend API RFC 9068 access tokens",
       "protocol": "openid-connect",
@@ -606,6 +623,7 @@
         "core.registry.write",
         "core.uploads.write",
         "core.execution.delegate",
+        "core.accounts.admin",
         "backend-api-audience",
         "backend.jobs.read",
         "backend.jobs.write",
@@ -651,6 +669,43 @@
         "oidc.ciba.grant.enabled": "false",
         "standard.token.exchange.enabled": "false",
         "booeluo.execution.delegation.enabled": "false"
+      }
+    },
+    {
+      "clientId": "booeluo-realm-sync",
+      "name": "Booeluo Scoped Realm Management Service Account",
+      "protocol": "openid-connect",
+      "enabled": true,
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "replace-me-realm-sync-secret",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "fullScopeAllowed": false,
+      "defaultClientScopes": ["basic"],
+      "optionalClientScopes": [],
+      "attributes": {
+        "access.token.lifespan": "120",
+        "standard.token.exchange.enabled": "false",
+        "booeluo.execution.delegation.enabled": "false"
+      }
+    }
+  ],
+  "users": [
+    {
+      "username": "service-account-booeluo-realm-sync",
+      "enabled": true,
+      "serviceAccountClientId": "booeluo-realm-sync",
+      "clientRoles": {
+        "realm-management": [
+          "manage-users",
+          "view-users",
+          "query-users",
+          "manage-clients",
+          "view-clients"
+        ]
       }
     }
   ]

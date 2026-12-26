@@ -53,6 +53,34 @@ ALLOWED_CONFIG_KEYS = frozenset({
     "SECURITY_BACKEND_SOURCE",
 })
 SECRET_PATH_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}(?:/[a-zA-Z0-9_-]{1,64})*$")
+ALLOWED_PREFIX_PATHS = frozenset({"providers/+"})
+ALLOWED_WORKLOAD_ACCESS = frozenset({"read", "write_only"})
+
+
+def is_valid_secret_path(secret_path):
+    return isinstance(secret_path, str) and (
+        secret_path in ALLOWED_PREFIX_PATHS or bool(SECRET_PATH_RE.fullmatch(secret_path))
+    )
+
+
+def render_workload_policy(workload):
+    secret_paths = workload.get("secret_paths") or [workload["name"]]
+    access = workload.get("access", "read")
+    rules = []
+    for secret_path in secret_paths:
+        if access == "write_only":
+            rules.append(f'path "kv/data/{secret_path}" {{ capabilities = ["create", "update"] }}')
+            rules.append(f'path "kv/delete/{secret_path}" {{ capabilities = ["update"] }}')
+            rules.append(f'path "kv/destroy/{secret_path}" {{ capabilities = ["update"] }}')
+            rules.append(f'path "kv/metadata/{secret_path}" {{ capabilities = ["read", "list"] }}')
+        else:
+            rules.append(f'path "kv/data/{secret_path}" {{ capabilities = ["read"] }}')
+    rules.extend([
+        'path "auth/token/lookup-self" { capabilities = ["read"] }',
+        'path "auth/token/renew-self" { capabilities = ["update"] }',
+        'path "auth/token/revoke-self" { capabilities = ["update"] }',
+    ])
+    return "\n".join(rules)
 
 
 class Failure(RuntimeError):
@@ -378,16 +406,8 @@ class Vault:
         }, root, (204,))
         for workload, certificate in workloads:
             name = workload["name"]
-            secret_paths = workload.get("secret_paths") or [name]
-            read_rules = "\n".join(
-                f'path "kv/data/{secret_path}" {{ capabilities = ["read"] }}'
-                for secret_path in secret_paths
-            )
             self.api(f"/v1/sys/policies/acl/workload-{name}", {
-                "policy": read_rules + "\n"
-                          'path "auth/token/lookup-self" { capabilities = ["read"] }\n'
-                          'path "auth/token/renew-self" { capabilities = ["update"] }\n'
-                          'path "auth/token/revoke-self" { capabilities = ["update"] }',
+                "policy": render_workload_policy(workload),
             }, root, (204,))
             self.api(f"/v1/auth/cert/certs/{name}", {
                 "certificate": certificate, "allowed_uri_sans": [workload["uri_san"]],
@@ -402,6 +422,8 @@ class Vault:
                 operator_policy += f'\npath "kv/data/{secret_path}" {{ capabilities = ["create", "update"] }}\n'
                 operator_policy += f'path "kv/delete/{secret_path}" {{ capabilities = ["update"] }}\n'
                 operator_policy += f'path "kv/metadata/{secret_path}" {{ capabilities = ["read"] }}\n'
+        operator_policy += '\npath "sys/policies/acl/workload-*" { capabilities = ["create", "read", "update", "delete"] }\n'
+        operator_policy += 'path "auth/cert/certs/*" { capabilities = ["create", "read", "update", "delete"] }\n'
         self.api("/v1/sys/policies/acl/security-operator", {"policy": operator_policy}, root, (204,))
         self.api("/v1/auth/cert/certs/security-operator", {
             "certificate": self.cert.read_text(), "token_policies": ["security-operator"],
@@ -413,6 +435,23 @@ class Vault:
             self.api("/v1/sys/audit", token=operator)
             self.api("/v1/auth/token/revoke-self", {}, root, (204,))
             self.api("/v1/auth/token/lookup-self", token=root, expected=(403,))
+        finally:
+            self.api("/v1/auth/token/revoke-self", {}, operator, (204,))
+
+    def reconcile_workloads(self, workloads=()):
+        operator = self.api("/v1/auth/cert/login", {"name": "security-operator"})["auth"]["client_token"]
+        try:
+            for workload, certificate in workloads:
+                name = workload["name"]
+                self.api(f"/v1/sys/policies/acl/workload-{name}", {
+                    "policy": render_workload_policy(workload),
+                }, operator, (204,))
+                self.api(f"/v1/auth/cert/certs/{name}", {
+                    "certificate": certificate, "allowed_uri_sans": [workload["uri_san"]],
+                    "token_policies": [f"workload-{name}"], "token_no_default_policy": True,
+                    "token_ttl": workload["token_ttl"], "token_max_ttl": workload["token_max_ttl"],
+                    "token_explicit_max_ttl": workload["token_max_ttl"],
+                }, operator, (204,))
         finally:
             self.api("/v1/auth/token/revoke-self", {}, operator, (204,))
 
@@ -467,7 +506,7 @@ def configured_workloads():
     claimed_paths = set()
     for item in records:
         if not isinstance(item, dict) or not {"name", "uri_san", "ca_file"} <= set(item) <= {
-                "name", "uri_san", "ca_file", "token_ttl", "token_max_ttl", "secret_paths"}:
+                "name", "uri_san", "ca_file", "token_ttl", "token_max_ttl", "secret_paths", "access"}:
             raise Failure("invalid workload record")
         name, identity = item["name"], item["uri_san"]
         if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", name) or name in names:
@@ -475,6 +514,9 @@ def configured_workloads():
         if (not isinstance(identity, str) or identity in identities or not re.fullmatch(
                 r"spiffe://[a-z0-9][a-z0-9.-]*/[A-Za-z0-9._~/-]+", identity)):
             raise Failure("workload role requires a unique, exact URI SAN")
+        access = item.get("access", "read")
+        if access not in ALLOWED_WORKLOAD_ACCESS:
+            raise Failure("workload access must be 'read' or 'write_only'")
         ttl, maximum = item.get("token_ttl", 900), item.get("token_max_ttl", 1800)
         if type(ttl) is not int or type(maximum) is not int or not 1 <= ttl <= maximum <= 3600:
             raise Failure("workload token TTL must be bounded to at most one hour")
@@ -486,20 +528,20 @@ def configured_workloads():
                 raise Failure("workload secret_paths must be a list of 1 to 64 exact KV paths")
             secret_paths = []
             for secret_path in raw_paths:
-                if (not isinstance(secret_path, str) or not SECRET_PATH_RE.fullmatch(secret_path)
-                        or secret_path in secret_paths):
-                    raise Failure("workload secret_paths must contain unique, exact relative KV paths without wildcards")
+                if not is_valid_secret_path(secret_path) or secret_path in secret_paths:
+                    raise Failure("workload secret_paths must contain unique, exact relative KV paths or providers/+ without wildcards")
                 secret_paths.append(secret_path)
         for secret_path in secret_paths:
-            if secret_path in claimed_paths:
-                raise Failure("workload secret_paths must not overlap across distinct workload roles")
-            claimed_paths.add(secret_path)
+            key = (access, secret_path)
+            if key in claimed_paths:
+                raise Failure("workload secret_paths must not overlap across distinct workload roles with the same access")
+            claimed_paths.add(key)
         ca = protected_path(item["ca_file"])
         pem = ca.read_text()
         validate_ca_bundle(pem)
         names.add(name)
         identities.add(identity)
-        record = item | {"token_ttl": ttl, "token_max_ttl": maximum}
+        record = item | {"token_ttl": ttl, "token_max_ttl": maximum, "access": access}
         if raw_paths is not None:
             record["secret_paths"] = secret_paths
         workloads.append((record, pem))
@@ -1027,17 +1069,211 @@ def export_trust(output_path=None):
     }, indent=2))
 
 
+def _realm_sync_token(client, base_url, realm, client_id, client_secret):
+    token_url = f"{base_url}/realms/{realm}/protocol/openid-connect/token"
+    body = parse.urlencode({
+        "grant_type": "client_credentials",
+        "client_id": client_id,
+        "client_secret": client_secret,
+    }).encode("utf-8")
+    req = request.Request(token_url, data=body, headers={
+        "Content-Type": "application/x-www-form-urlencoded",
+    })
+    with client.open(req, timeout=10) as response:
+        payload = json.loads(response.read(65537))
+    token = payload.get("access_token")
+    if not isinstance(token, str) or not token:
+        raise Failure("Keycloak service account did not return an access token")
+    return token
+
+
+def _kc_admin_request(client, base_url, token, method, path, body=None, expected=(200,)):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Authorization": f"Bearer {token}"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+    try:
+        response = client.open(req, timeout=10)
+    except error.HTTPError as exc:
+        response = exc
+    with response:
+        if response.status not in expected:
+            raise Failure(f"Keycloak admin {method} {path}: HTTP {response.status}")
+        raw = response.read(65537)
+        if not raw or response.status == 204:
+            return None
+        return json.loads(raw)
+
+
+def _kc_client_context(realm_base_url=None):
+    mode, _ = transport_config()
+    discovery_override = os.getenv("SECURITY_OIDC_DISCOVERY_URL", "").strip()
+    issuer = https_url(
+        os.getenv("SECURITY_OIDC_ISSUER", "https://localhost:18443/realms/booeluo"),
+        loopback_only=(mode == "native_tls" and not discovery_override),
+        allow_path=True,
+    )
+    if "/realms/" not in issuer:
+        raise Failure("SECURITY_OIDC_ISSUER must include /realms/<realm>")
+    default_base, realm = issuer.rsplit("/realms/", 1)
+    if realm_base_url:
+        base_url = https_url(realm_base_url, loopback_only=(mode == "native_tls"), allow_path=False)
+    elif discovery_override and "/realms/" in discovery_override:
+        base_url = https_url(discovery_override.rsplit("/realms/", 1)[0], loopback_only=(mode == "native_tls"), allow_path=False)
+    else:
+        base_url = default_base
+    ca = protected_path(os.environ["SECURITY_OIDC_CA"])
+    context = ssl.create_default_context(cafile=str(ca))
+    return build_https_opener(context), base_url, realm
+
+
+def sync_clients_cmd(realm_file, client_secret_file, realm_base_url=None, client_id="booeluo-realm-sync"):
+    secret_val = protected_path(client_secret_file).read_text(encoding="utf-8").strip()
+    if not secret_val:
+        raise Failure("client secret file is empty")
+    realm_doc = json.loads(Path(realm_file).read_text(encoding="utf-8"))
+    targets = {
+        item["clientId"]: item
+        for item in realm_doc.get("clients", [])
+        if item.get("clientId") in {"core-browser", "frontend-gateway"}
+    }
+    client, base_url, realm = _kc_client_context(realm_base_url)
+    token = _realm_sync_token(client, base_url, realm, client_id, secret_val)
+    updated = []
+    for cid, desired in sorted(targets.items()):
+        query = parse.urlencode({"clientId": cid})
+        found = _kc_admin_request(client, base_url, token, "GET", f"/admin/realms/{realm}/clients?{query}")
+        if not found:
+            continue
+        current = found[0]
+        changed = False
+        for field in ("redirectUris", "webOrigins", "secret"):
+            if field in desired and current.get(field) != desired[field]:
+                current[field] = desired[field]
+                changed = True
+        desired_logout = (desired.get("attributes") or {}).get("post.logout.redirect.uris")
+        if desired_logout is not None:
+            attrs = dict(current.get("attributes") or {})
+            if attrs.get("post.logout.redirect.uris") != desired_logout:
+                attrs["post.logout.redirect.uris"] = desired_logout
+                current["attributes"] = attrs
+                changed = True
+        if changed:
+            _kc_admin_request(
+                client, base_url, token, "PUT",
+                f"/admin/realms/{realm}/clients/{current['id']}", current, expected=(204,),
+            )
+            updated.append(cid)
+    print(json.dumps({"realm": realm, "updated": updated}))
+
+
+def _write_secret_file_atomic(dest_path, content):
+    dest = Path(dest_path)
+    if not dest.is_absolute() or ".." in dest.parts:
+        raise Failure("password file path must be absolute without parent traversal")
+    dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = dest.parent / f".secret-{secrets.token_hex(8)}"
+    with tmp.open("x", encoding="utf-8") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        handle.write(content)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, dest)
+    sync_directory(dest.parent)
+
+
+def _generate_temp_password():
+    alphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789-_"
+    return "".join(secrets.choice(alphabet) for _ in range(32))
+
+
+def provision_admin_cmd(username, password_file, client_secret_file, realm_base_url=None, client_id="booeluo-realm-sync"):
+    if not re.fullmatch(r"[a-zA-Z0-9._-]{3,64}", username):
+        raise Failure("admin username must match ^[a-zA-Z0-9._-]{3,64}$")
+    secret_val = protected_path(client_secret_file).read_text(encoding="utf-8").strip()
+    if not secret_val:
+        raise Failure("client secret file is empty")
+    client, base_url, realm = _kc_client_context(realm_base_url)
+    token = _realm_sync_token(client, base_url, realm, client_id, secret_val)
+    query = parse.urlencode({"username": username, "exact": "true"})
+    existing = _kc_admin_request(client, base_url, token, "GET", f"/admin/realms/{realm}/users?{query}") or []
+    if existing:
+        user = existing[0]
+        print(json.dumps({"subject": user["id"], "username": username, "created": False}))
+        return
+    temp_password = _generate_temp_password()
+    _write_secret_file_atomic(password_file, temp_password + "\n")
+    _kc_admin_request(client, base_url, token, "POST", f"/admin/realms/{realm}/users", {
+        "username": username,
+        "enabled": True,
+        "emailVerified": False,
+        "requiredActions": ["UPDATE_PASSWORD"],
+        "credentials": [{
+            "type": "password",
+            "value": temp_password,
+            "temporary": True,
+        }],
+    }, expected=(201,))
+    created = _kc_admin_request(client, base_url, token, "GET", f"/admin/realms/{realm}/users?{query}") or []
+    if not created:
+        raise Failure("created admin user could not be read back")
+    user_id = created[0]["id"]
+    role_reps = []
+    for role_name in ("backend-admin", "platform-admin"):
+        rep = _kc_admin_request(client, base_url, token, "GET", f"/admin/realms/{realm}/roles/{role_name}")
+        if rep:
+            role_reps.append(rep)
+    if role_reps:
+        _kc_admin_request(
+            client, base_url, token, "POST",
+            f"/admin/realms/{realm}/users/{user_id}/role-mappings/realm",
+            role_reps, expected=(204,),
+        )
+    print(json.dumps({"subject": user_id, "username": username, "created": True}))
+
+
+def revoke_user_sessions_cmd(subject, client_secret_file, disable=False, realm_base_url=None, client_id="booeluo-realm-sync"):
+    if not re.fullmatch(r"[0-9a-fA-F-]{8,64}", subject):
+        raise Failure("invalid user subject identifier")
+    secret_val = protected_path(client_secret_file).read_text(encoding="utf-8").strip()
+    if not secret_val:
+        raise Failure("client secret file is empty")
+    client, base_url, realm = _kc_client_context(realm_base_url)
+    token = _realm_sync_token(client, base_url, realm, client_id, secret_val)
+    if disable:
+        _kc_admin_request(
+            client, base_url, token, "PUT",
+            f"/admin/realms/{realm}/users/{subject}",
+            {"enabled": False}, expected=(204,),
+        )
+    _kc_admin_request(
+        client, base_url, token, "POST",
+        f"/admin/realms/{realm}/users/{subject}/logout",
+        {}, expected=(204,),
+    )
+    print(json.dumps({"subject": subject, "disabled": bool(disable), "sessions_revoked": True}))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
         choices=["build", "up", "down", "restart", "status", "logs", "test", "unseal",
-                 "install-quadlets", "uninstall-quadlets", "export-trust"],
+                 "install-quadlets", "uninstall-quadlets", "export-trust",
+                 "reconcile-workloads", "sync-clients", "provision-admin", "revoke-user-sessions"],
     )
     parser.add_argument("--from", dest="source_dir", help="rendered Quadlet directory for install-quadlets")
     parser.add_argument("--output", dest="output_path", help="destination file for export-trust")
     parser.add_argument("--instance", help="Security instance name (defaults to SECURITY_INSTANCE or security)")
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON for status")
+    parser.add_argument("--realm-file", help="rendered realm JSON file for sync-clients")
+    parser.add_argument("--client-secret-file", help="client secret file for booeluo-realm-sync")
+    parser.add_argument("--realm-base-url", help="optional Keycloak base URL override")
+    parser.add_argument("--username", help="initial admin username for provision-admin")
+    parser.add_argument("--password-file", help="output path (0600) for generated temporary password")
+    parser.add_argument("--subject", help="Keycloak user subject UUID for revoke-user-sessions")
+    parser.add_argument("--disable", action="store_true", help="disable user when revoking sessions")
     args = parser.parse_args()
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -1053,6 +1289,33 @@ def main():
         if args.action == "export-trust":
             export_trust(args.output_path)
             return 0
+        if args.action == "sync-clients":
+            if not args.realm_file or not args.client_secret_file:
+                raise Failure("sync-clients requires --realm-file and --client-secret-file")
+            sync_clients_cmd(args.realm_file, args.client_secret_file, args.realm_base_url)
+            return 0
+        if args.action == "provision-admin":
+            if not args.username or not args.password_file or not args.client_secret_file:
+                raise Failure("provision-admin requires --username, --password-file, and --client-secret-file")
+            provision_admin_cmd(args.username, args.password_file, args.client_secret_file, args.realm_base_url)
+            return 0
+        if args.action == "revoke-user-sessions":
+            if not args.subject or not args.client_secret_file:
+                raise Failure("revoke-user-sessions requires --subject and --client-secret-file")
+            revoke_user_sessions_cmd(args.subject, args.client_secret_file, args.disable, args.realm_base_url)
+            return 0
+        if args.action == "reconcile-workloads":
+            directory = data_root()
+            with locked(directory):
+                workloads = configured_workloads()
+                state = read_record(directory, "instance.json")
+                if not isinstance(state, dict) or state.get("bootstrap_complete") is not True:
+                    raise Failure("OpenBao instance is not bootstrapped; run up first")
+                Vault().reconcile_workloads(workloads)
+                state["workloads_sha256"] = share_digest(workloads)
+                durable_json(directory, "instance.json", state)
+                print("OpenBao: workload policies reconciled")
+                return 0
         verify_rootless()
         if args.action == "install-quadlets":
             if not args.source_dir:

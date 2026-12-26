@@ -28,18 +28,41 @@ will not add an administrator. Use the [offline administrator recovery
 procedure](https://www.keycloak.org/server/bootstrap-admin-recovery) with
 Keycloak stopped and the same database configuration.
 
-### Add a Booeluo user
+### Add or bootstrap a Booeluo user
 
-In the Admin Console, select the **booeluo** realm, then **Users → Add user**.
-Open **Credentials** for that user and set an initial password. The user signs
-in from Core using **Sign in with Security**. Before the first successful
-sign-in, a Core operator must link the Keycloak identity to the intended
-native Core account and give that account its permissions. Matching usernames
-do not link accounts.
+Automated first-run installation provisions the initial application admin in the
+`booeluo` realm via the scoped `booeluo-realm-sync` service account:
+
+```bash
+python3 -B scripts/securityctl.py provision-admin \
+  --username admin \
+  --password-file /run/booeluo/secrets/initial-admin.password \
+  --client-secret-file /run/booeluo/secrets/keycloak-realm-sync-client.secret
+```
+
+The command generates a strong temporary password, writes it atomically (`0600`)
+to `--password-file` without printing it, requires a password change on first
+login (`UPDATE_PASSWORD`), and assigns `backend-admin` and `platform-admin`.
+If the user already exists, credentials and MFA settings are left untouched.
+
+To synchronize OIDC client redirect URIs/secrets without permanent `master`
+realm `bootstrap-admin` credentials, run:
+
+```bash
+python3 -B scripts/securityctl.py sync-clients \
+  --realm-file /path/to/rendered/booeluo-realm.json \
+  --client-secret-file /run/booeluo/secrets/keycloak-realm-sync-client.secret
+```
+
+For manual additions in the Admin Console, select the **booeluo** realm, then
+**Users → Add user**. Open **Credentials** and set an initial password. Before
+the first successful sign-in, a Core operator must link the Keycloak identity
+to the intended native Core account and give that account its permissions.
+Matching usernames do not link accounts.
 
 To let a user administer Backend jobs, assign the `backend-admin` realm role
-under **Role mapping**. Without it, Security leaves `backend.jobs.admin` and
-`backend.admin` out of that user's tokens even when Frontend requests them.
+under **Role mapping**; to administer Core accounts and groups, assign
+`platform-admin`.
 
 ## OpenBao: sign in with your operator certificate
 
