@@ -99,7 +99,13 @@ class TestProvisionAdminIdempotence(unittest.TestCase):
             def fake_admin(client, base_url, token, method, path, body=None, expected=(200,)):
                 calls.append((method, path))
                 if method == "GET" and "/users?" in path:
-                    return [{"id": "11111111-2222-3333-4444-555555555555", "username": "admin"}]
+                    return [{
+                        "id": "11111111-2222-3333-4444-555555555555",
+                        "username": "admin",
+                        "attributes": {"booeluo_bootstrap_managed": ["true"]},
+                    }]
+                if method == "GET" and "/role-mappings/realm" in path:
+                    return [{"name": "backend-admin"}, {"name": "platform-admin"}]
                 raise AssertionError(f"unexpected call: {method} {path}")
 
             buf = io.StringIO()
@@ -111,10 +117,30 @@ class TestProvisionAdminIdempotence(unittest.TestCase):
                 securityctl.provision_admin_cmd("admin", str(pw_file), str(secret_file))
 
             self.assertFalse(pw_file.exists())
-            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(calls), 2)
             out = json.loads(buf.getvalue())
             self.assertFalse(out["created"])
             self.assertEqual(out["subject"], "11111111-2222-3333-4444-555555555555")
+
+    def test_refuses_to_adopt_unmanaged_existing_user(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            secret_file = Path(tmp) / "client.secret"
+            secret_file.write_text("dummy-secret", encoding="utf-8")
+            os.chmod(secret_file, 0o600)
+            pw_file = Path(tmp) / "initial-admin.password"
+
+            def fake_admin(client, base_url, token, method, path, body=None, expected=(200,)):
+                if method == "GET" and "/users?" in path:
+                    return [{"id": "99999999-2222-3333-4444-555555555555", "username": "admin"}]
+                raise AssertionError(f"unexpected call: {method} {path}")
+
+            with mock.patch.object(securityctl, "protected_path", side_effect=lambda p, **_: Path(p)), \
+                 mock.patch.object(securityctl, "_kc_client_context", return_value=(None, "https://127.0.0.1:18443", "booeluo")), \
+                 mock.patch.object(securityctl, "_realm_sync_token", return_value="tok"), \
+                 mock.patch.object(securityctl, "_kc_admin_request", side_effect=fake_admin):
+                with self.assertRaises(securityctl.Failure):
+                    securityctl.provision_admin_cmd("admin", str(pw_file), str(secret_file))
+            self.assertFalse(pw_file.exists())
 
     def test_creates_admin_with_temp_password_without_printing(self):
         with tempfile.TemporaryDirectory() as tmp:

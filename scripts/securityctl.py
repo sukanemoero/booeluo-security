@@ -1200,7 +1200,29 @@ def provision_admin_cmd(username, password_file, client_secret_file, realm_base_
     existing = _kc_admin_request(client, base_url, token, "GET", f"/admin/realms/{realm}/users?{query}") or []
     if existing:
         user = existing[0]
-        print(json.dumps({"subject": user["id"], "username": username, "created": False}))
+        attrs = user.get("attributes") or {}
+        if attrs.get("booeluo_bootstrap_managed") != ["true"]:
+            raise Failure("existing user with this username was not created by Booeluo bootstrap; refusing to adopt")
+        user_id = user["id"]
+        # Reconcile missing realm roles without resetting password, MFA, or enabled state.
+        current_roles = _kc_admin_request(
+            client, base_url, token, "GET",
+            f"/admin/realms/{realm}/users/{user_id}/role-mappings/realm",
+        ) or []
+        have = {r.get("name") for r in current_roles if isinstance(r, dict)}
+        missing = []
+        for role_name in ("backend-admin", "platform-admin"):
+            if role_name not in have:
+                rep = _kc_admin_request(client, base_url, token, "GET", f"/admin/realms/{realm}/roles/{role_name}")
+                if rep:
+                    missing.append(rep)
+        if missing:
+            _kc_admin_request(
+                client, base_url, token, "POST",
+                f"/admin/realms/{realm}/users/{user_id}/role-mappings/realm",
+                missing, expected=(204,),
+            )
+        print(json.dumps({"subject": user_id, "username": username, "created": False}))
         return
     temp_password = _generate_temp_password()
     _write_secret_file_atomic(password_file, temp_password + "\n")
@@ -1208,6 +1230,7 @@ def provision_admin_cmd(username, password_file, client_secret_file, realm_base_
         "username": username,
         "enabled": True,
         "emailVerified": False,
+        "attributes": {"booeluo_bootstrap_managed": ["true"]},
         "requiredActions": ["UPDATE_PASSWORD"],
         "credentials": [{
             "type": "password",
