@@ -60,6 +60,14 @@ class TestRealmAndServiceAccount(unittest.TestCase):
                    if "kc-admin-api" in d.get("defaultClientScopes", []) + d.get("optionalClientScopes", [])}
         self.assertEqual(holders, {"booeluo-realm-sync"})
 
+    def test_bootstrap_marker_is_kept_and_admin_only(self):
+        # Keycloak silently drops undeclared user attributes, and a user must not be able to set this one.
+        provider = self.realm["components"]["org.keycloak.userprofile.UserProfileProvider"][0]
+        profile = json.loads(provider["config"]["kc.user.profile.config"][0])
+        self.assertNotIn("unmanagedAttributePolicy", profile)
+        attributes = {a["name"]: a for a in profile["attributes"]}
+        self.assertEqual(attributes["booeluo_bootstrap_managed"]["permissions"], {"view": ["admin"], "edit": ["admin"]})
+
 
 class TestOpenBaoPolicies(unittest.TestCase):
     def test_secret_path_validation(self):
