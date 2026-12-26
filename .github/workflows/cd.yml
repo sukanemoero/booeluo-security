@@ -2,7 +2,7 @@ name: Publish OCI images
 
 'on':
   push:
-    branches: [main]
+    branches: [main, dev]
     tags: ['v*']
   workflow_dispatch:
 
@@ -27,8 +27,9 @@ jobs:
     if: >-
       needs.ci.result == 'success' &&
       ((github.event_name == 'push' &&
-        (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
-       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+        (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' || startsWith(github.ref, 'refs/tags/v'))) ||
+       (github.event_name == 'workflow_dispatch' &&
+        (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -111,7 +112,11 @@ jobs:
             echo "::notice::Distribution repository does not resolve to sukanemoero/booeluo; skipping dispatch."
             exit 0
           fi
-          gh workflow run update-images-lock.yml --repo sukanemoero/booeluo \
+          ref_args=()
+          if [[ "$GITHUB_REF" == "refs/heads/dev" ]]; then
+            ref_args=(--ref dev)
+          fi
+          gh workflow run update-images-lock.yml --repo sukanemoero/booeluo "${ref_args[@]}" \
             -f source_repository="$GITHUB_REPOSITORY" -f source_run_id="$GITHUB_RUN_ID"
       - name: Rootless Podman diagnostics
         if: failure()
