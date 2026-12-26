@@ -100,6 +100,14 @@
       }
     ]
   },
+  "clientScopeMappings": {
+    "realm-management": [
+      {
+        "client": "booeluo-realm-sync",
+        "roles": ["manage-users", "view-users", "query-users", "manage-clients", "view-clients", "view-realm"]
+      }
+    ]
+  },
   "scopeMappings": [
     {
       "clientScope": "backend.jobs.admin",
@@ -258,6 +266,27 @@
     }
   ],
   "clientScopes": [
+    {
+      "name": "kc-admin-api",
+      "description": "Audience that the Keycloak admin API requires",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "admin-api-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-admin-api-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "introspection.token.claim": "true",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
     {
       "name": "basic",
       "description": "OpenID Connect subject claim mapper",
@@ -684,7 +713,7 @@
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": true,
       "fullScopeAllowed": false,
-      "defaultClientScopes": ["basic"],
+      "defaultClientScopes": ["basic", "kc-admin-api"],
       "optionalClientScopes": [],
       "attributes": {
         "access.token.lifespan": "120",
@@ -704,7 +733,8 @@
           "view-users",
           "query-users",
           "manage-clients",
-          "view-clients"
+          "view-clients",
+          "view-realm"
         ]
       }
     }

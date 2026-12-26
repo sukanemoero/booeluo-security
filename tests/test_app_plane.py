@@ -49,10 +49,16 @@ class TestRealmAndServiceAccount(unittest.TestCase):
         users = {u["username"]: u for u in self.realm.get("users", [])}
         sa_user = users["service-account-booeluo-realm-sync"]
         self.assertEqual(sa_user["serviceAccountClientId"], "booeluo-realm-sync")
-        self.assertEqual(
-            set(sa_user["clientRoles"]["realm-management"]),
-            {"manage-users", "view-users", "query-users", "manage-clients", "view-clients"},
-        )
+        # view-realm: provision-admin looks up the realm roles that it assigns.
+        roles = {"manage-users", "view-users", "query-users", "manage-clients", "view-clients", "view-realm"}
+        self.assertEqual(set(sa_user["clientRoles"]["realm-management"]), roles)
+        # Without full scope, the admin API needs its audience and an explicit mapping of every role.
+        self.assertIn("kc-admin-api", sync["defaultClientScopes"])
+        mapped = {m["client"]: set(m["roles"]) for m in self.realm["clientScopeMappings"]["realm-management"]}
+        self.assertEqual(mapped, {"booeluo-realm-sync": roles})
+        holders = {c for c, d in self.clients.items()
+                   if "kc-admin-api" in d.get("defaultClientScopes", []) + d.get("optionalClientScopes", [])}
+        self.assertEqual(holders, {"booeluo-realm-sync"})
 
 
 class TestOpenBaoPolicies(unittest.TestCase):
