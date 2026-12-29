@@ -1707,7 +1707,10 @@ def lifecycle_acceptance(stack, keycloak_image=None):
 
             # Live containerized Gate G02: legacy providers/default -> opted-in providers/+ upgrade with reader/writer isolation
             g02_name, g02_clients, g02_url, g02_ca = stack.vault("g02")
+            g02_ca.chmod(0o600)
             g02_op_cert = stack.directory / "g02/operator.crt"
+            g02_op_cert.chmod(0o600)
+            wait(lambda: g02_clients["operator"].json("/v1/sys/health", 501))
             g02_dir = stack.directory / "g02-unseal"
             g02_dir.mkdir(mode=0o700)
             g02_ca_base = stack.directory / "g02/vault-transport"
