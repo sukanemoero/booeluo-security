@@ -444,17 +444,32 @@ class Vault:
         try:
             for workload, certificate in workloads:
                 name = workload["name"]
-                self.api(f"/v1/sys/policies/acl/workload-{name}", {
-                    "policy": render_workload_policy(workload),
-                }, operator, (204,))
-                self.api(f"/v1/auth/cert/certs/{name}", {
-                    "certificate": certificate, "allowed_uri_sans": [workload["uri_san"]],
-                    "token_policies": [f"workload-{name}"], "token_no_default_policy": True,
-                    "token_ttl": workload["token_ttl"], "token_max_ttl": workload["token_max_ttl"],
-                    "token_explicit_max_ttl": workload["token_max_ttl"],
-                }, operator, (204,))
+                try:
+                    self.api(f"/v1/sys/policies/acl/workload-{name}", {
+                        "policy": render_workload_policy(workload),
+                    }, operator, (204,))
+                except Failure as exc:
+                    hint = ""
+                    if "HTTP 403" in str(exc):
+                        hint = " (operator policy may predate workload reconciliation support)"
+                    raise Failure(f"OpenBao reconcile failed for workload '{name}' policy: {exc}{hint}") from exc
+                try:
+                    self.api(f"/v1/auth/cert/certs/{name}", {
+                        "certificate": certificate, "allowed_uri_sans": [workload["uri_san"]],
+                        "token_policies": [f"workload-{name}"], "token_no_default_policy": True,
+                        "token_ttl": workload["token_ttl"], "token_max_ttl": workload["token_max_ttl"],
+                        "token_explicit_max_ttl": workload["token_max_ttl"],
+                    }, operator, (204,))
+                except Failure as exc:
+                    hint = ""
+                    if "HTTP 403" in str(exc):
+                        hint = " (operator policy may predate workload reconciliation support)"
+                    raise Failure(f"OpenBao reconcile failed for workload '{name}' cert role: {exc}{hint}") from exc
         finally:
-            self.api("/v1/auth/token/revoke-self", {}, operator, (204,))
+            try:
+                self.api("/v1/auth/token/revoke-self", {}, operator, (204,))
+            except Exception:
+                pass
 
 
 def unseal(vault, gpg, encrypted_shares):
@@ -475,6 +490,32 @@ def unseal(vault, gpg, encrypted_shares):
 
 def share_digest(shares):
     return hashlib.sha256(json.dumps(shares, separators=(",", ":")).encode()).hexdigest()
+
+
+def canonical_workloads_digest(workloads):
+    normalized = []
+    for record, pem in sorted(workloads, key=lambda pair: pair[0]["name"]):
+        normalized.append({
+            "name": record["name"],
+            "uri_san": record["uri_san"],
+            "access": record.get("access", "read"),
+            "token_ttl": record.get("token_ttl", 900),
+            "token_max_ttl": record.get("token_max_ttl", 1800),
+            "secret_paths": list(record.get("secret_paths") or [record["name"]]),
+            "ca_pem_sha256": hashlib.sha256(pem.strip().encode("utf-8")).hexdigest(),
+        })
+    return hashlib.sha256(
+        json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _workloads_match(state, workloads):
+    if state.get("workloads_sha256", share_digest([])) == share_digest(workloads):
+        return True
+    recorded_canonical = state.get("workloads_canonical_sha256")
+    if isinstance(recorded_canonical, str) and recorded_canonical == canonical_workloads_digest(workloads):
+        return True
+    return False
 
 
 def validate_ca_bundle(pem):
@@ -563,7 +604,13 @@ def can_reconcile_provider_paths(state, workloads):
     if any(record.get("secret_paths") != ["providers/+"] for record, _ in workloads):
         return False
     legacy = [(record | {"secret_paths": ["providers/default"]}, pem) for record, pem in workloads]
-    return state.get("workloads_sha256") == share_digest(legacy)
+    recorded_sha = state.get("workloads_sha256")
+    if recorded_sha in (share_digest(legacy), share_digest(list(reversed(legacy)))):
+        return True
+    recorded_canonical = state.get("workloads_canonical_sha256")
+    if isinstance(recorded_canonical, str) and recorded_canonical == canonical_workloads_digest(legacy):
+        return True
+    return False
 
 
 def verify_initialized_vault(directory, vault, state, shares, health):
@@ -578,7 +625,7 @@ def verify_initialized_vault(directory, vault, state, shares, health):
         raise Failure("OpenBao cluster does not match local state; use operator recovery")
 
 
-def ensure_vault(directory, vault, bootstrap):
+def ensure_vault(directory, vault, bootstrap, *, allow_reconcile=True):
     workloads = configured_workloads()
     state = read_record(directory, "instance.json")
     progress = read_record(directory, "bootstrap-pending.json")
@@ -592,15 +639,18 @@ def ensure_vault(directory, vault, bootstrap):
         else:
             raise Failure("interrupted OpenBao bootstrap; use operator recovery")
     if health["initialized"]:
-        if not isinstance(state, dict):
+        if not isinstance(state, dict) or state.get("bootstrap_complete") is not True or shares is None:
             raise Failure("initialized OpenBao without complete local state; use operator recovery")
-        changed = state.get("workloads_sha256", share_digest([])) != share_digest(workloads)
-        if changed and not can_reconcile_provider_paths(state, workloads):
+        if state.get("shares_sha256") != share_digest(shares):
+            raise Failure("encrypted shares differ from the bootstrap record; use operator recovery")
+        changed = not _workloads_match(state, workloads)
+        if changed and (not allow_reconcile or progress is not None or not can_reconcile_provider_paths(state, workloads)):
             raise Failure("workload roles changed; reconcile the initialized instance before starting")
         verify_initialized_vault(directory, vault, state, shares, health)
         if changed:
             vault.reconcile_workloads(workloads)
             state["workloads_sha256"] = share_digest(workloads)
+            state["workloads_canonical_sha256"] = canonical_workloads_digest(workloads)
             durable_json(directory, "instance.json", state)
             print("OpenBao: managed provider path policies reconciled")
         return
@@ -623,9 +673,13 @@ def ensure_vault(directory, vault, bootstrap):
     vault.configure_operator(gpg.decrypt(response["root_token"]), workloads)
     if health["sealed"] or not health.get("cluster_id"):
         raise Failure("OpenBao is not ready after bootstrap")
-    durable_json(directory, "instance.json", {"cluster_id": health["cluster_id"],
-                 "shares_sha256": share_digest(ciphertexts), "workloads_sha256": share_digest(workloads),
-                 "bootstrap_complete": True})
+    durable_json(directory, "instance.json", {
+        "cluster_id": health["cluster_id"],
+        "shares_sha256": share_digest(ciphertexts),
+        "workloads_sha256": share_digest(workloads),
+        "workloads_canonical_sha256": canonical_workloads_digest(workloads),
+        "bootstrap_complete": True,
+    })
     (directory / "bootstrap-pending.json").unlink()
     sync_directory(directory)
 
@@ -1048,6 +1102,24 @@ def report_status(instance, components, *, as_json=False):
     return 0 if aggregate else 1
 
 
+_LOG_SECRET_PATTERNS = (
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S),
+     "[REDACTED PRIVATE KEY]"),
+    (re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(x-vault-token\s*[:=]\s*)[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"\b(?:hvs|hvb|hvr)\.[A-Za-z0-9._-]{8,}\b"), "[REDACTED VAULT TOKEN]"),
+    (re.compile(r"(?i)((?:client_secret|password|passphrase|api_key|refresh_token|access_token|root_token)\s*[:=]\s*\"?)[^\s\"',;&]+"),
+     r"\1[REDACTED]"),
+)
+
+
+def redact_log_text(text):
+    redacted = text
+    for pattern, repl in _LOG_SECRET_PATTERNS:
+        redacted = pattern.sub(repl, redacted)
+    return redacted
+
+
 def show_logs(instance, components):
     raw_lines = os.getenv("SECURITY_LOG_LINES", "100")
     if not re.fullmatch(r"[1-9][0-9]{0,3}", raw_lines):
@@ -1058,7 +1130,11 @@ def show_logs(instance, components):
     argv = ["journalctl", "--user", "--no-pager", "-n", raw_lines]
     for unit in units:
         argv += ["-u", unit]
-    proc = subprocess.run(argv, check=False)
+    proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+    if proc.stdout:
+        sys.stdout.write(redact_log_text(proc.stdout))
+    if proc.stderr:
+        sys.stderr.write(redact_log_text(proc.stderr))
     return proc.returncode
 
 
@@ -1182,19 +1258,48 @@ def sync_clients_cmd(realm_file, client_secret_file, realm_base_url=None, client
             if field in desired and current.get(field) != desired[field]:
                 current[field] = desired[field]
                 changed = True
-        desired_logout = (desired.get("attributes") or {}).get("post.logout.redirect.uris")
-        if desired_logout is not None:
-            attrs = dict(current.get("attributes") or {})
-            if attrs.get("post.logout.redirect.uris") != desired_logout:
-                attrs["post.logout.redirect.uris"] = desired_logout
-                current["attributes"] = attrs
-                changed = True
+        desired_attrs = desired.get("attributes") or {}
+        for attr_key in ("post.logout.redirect.uris", "backchannel.logout.url",
+                         "backchannel.logout.session.required", "backchannel.logout.revoke.offline.tokens"):
+            if attr_key in desired_attrs:
+                attrs = dict(current.get("attributes") or {})
+                if attrs.get(attr_key) != desired_attrs[attr_key]:
+                    attrs[attr_key] = desired_attrs[attr_key]
+                    current["attributes"] = attrs
+                    changed = True
         if changed:
             _kc_admin_request(
                 client, base_url, token, "PUT",
                 f"/admin/realms/{realm}/clients/{current['id']}", current, expected=(204,),
             )
             updated.append(cid)
+        # Reconcile missing declared client scopes on upgraded realms without stripping existing assignments.
+        desired_opt = desired.get("optionalClientScopes") or []
+        desired_def = desired.get("defaultClientScopes") or []
+        if desired_opt or desired_def:
+            realm_scopes = _kc_admin_request(client, base_url, token, "GET", f"/admin/realms/{realm}/client-scopes") or []
+            scope_ids = {s.get("name"): s.get("id") for s in realm_scopes if isinstance(s, dict)}
+            cur_opt = set(current.get("optionalClientScopes") or [])
+            cur_def = set(current.get("defaultClientScopes") or [])
+            scope_changed = False
+            for scope_name in desired_opt:
+                if scope_name not in cur_opt and scope_name not in cur_def and scope_ids.get(scope_name):
+                    _kc_admin_request(
+                        client, base_url, token, "PUT",
+                        f"/admin/realms/{realm}/clients/{current['id']}/optional-client-scopes/{scope_ids[scope_name]}",
+                        None, expected=(204,),
+                    )
+                    scope_changed = True
+            for scope_name in desired_def:
+                if scope_name not in cur_def and scope_ids.get(scope_name):
+                    _kc_admin_request(
+                        client, base_url, token, "PUT",
+                        f"/admin/realms/{realm}/clients/{current['id']}/default-client-scopes/{scope_ids[scope_name]}",
+                        None, expected=(204,),
+                    )
+                    scope_changed = True
+            if scope_changed and cid not in updated:
+                updated.append(cid)
     print(json.dumps({"realm": realm, "updated": updated}))
 
 
@@ -1374,6 +1479,7 @@ def main():
                 verify_initialized_vault(directory, vault, state, shares, health)
                 vault.reconcile_workloads(workloads)
                 state["workloads_sha256"] = share_digest(workloads)
+                state["workloads_canonical_sha256"] = canonical_workloads_digest(workloads)
                 durable_json(directory, "instance.json", state)
                 print("OpenBao: workload policies reconciled")
                 return 0
@@ -1413,7 +1519,7 @@ def main():
                 if start_errors:
                     raise Failure(f"failed to start units: {', '.join(start_errors)}")
             if args.action == "unseal":
-                ensure_vault(directory, Vault(), bootstrap=False)
+                ensure_vault(directory, Vault(), bootstrap=False, allow_reconcile=False)
                 print("OpenBao: unsealed and instance verified")
                 return 0
             by_name = dict(components)

@@ -91,6 +91,7 @@ file referenced by `SECURITY_CONFIG` (parsed strictly without shell evaluation):
 | `SECURITY_VAULT_CA` | TLS CA PEM, mode `0600`. |
 | `SECURITY_VAULT_OPERATOR_CERT`, `SECURITY_VAULT_OPERATOR_KEY` | Authorized operator leaf/key on protected tmpfs. |
 | `SECURITY_VAULT_WORKLOADS` | Optional protected JSON defining OpenBao workload cert roles, `access` (`read` default or `write_only`), and exact non-overlapping `secret_paths` (or single-segment `providers/+`, no `*` wildcards or traversal). |
+| `SECURITY_RECONCILE_PROVIDER_PATHS` | Optional explicit opt-in (`1`) allowing `make up`/`restart` to migrate only the exact recognized two-role `["providers/default"]` workload policy to `["providers/+"]` after verifying cluster identity and shares. Never enabled by `make unseal`, and never widens custom paths, roles, SANs, CAs, or TTLs. |
 | `SECURITY_UNSEAL_DIR` | Defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/booeluo/security/openbao/unseal/`. Outside Git, `0700`, no symlinks. |
 | `SECURITY_GPG_HOME` | `0700` tmpfs directory containing the decryption key material. |
 | `SECURITY_GPG_FINGERPRINT`, `SECURITY_GPG_PUBLIC_KEY` | Exact recipient fingerprint and binary `gpg --export` (`0600`, single key). |
@@ -113,7 +114,8 @@ file referenced by `SECURITY_CONFIG` (parsed strictly without shell evaluation):
   `python3 -B scripts/securityctl.py status --json` for machine-readable
   `schema_version: 1` readiness output for Main `booeluo` orchestration.
 - `make logs` displays `journalctl --user` logs scoped to the instance's units.
-- `make unseal` unseals OpenBao only; it never initializes or restarts Keycloak.
+- `make unseal` unseals OpenBao only; it never initializes, reconciles policies, or restarts Keycloak.
+- `make reconcile-workloads` explicitly reconciles OpenBao workload policies and cert roles against `SECURITY_VAULT_WORKLOADS` after verifying `bootstrap_complete`, `cluster_id`, and encrypted shares. Requires an OpenBao instance bootstrapped with an operator policy granting `sys/policies/acl/workload-*` and `auth/cert/certs/*` (pre-v0.2.0 single-role deployments require operator recovery rather than in-place reconciliation).
 - `make restart` stops and restarts the instance units and restores readiness.
 - `make down` stops the instance units without deleting persistent storage,
   networks, CA state, or encrypted unseal records.

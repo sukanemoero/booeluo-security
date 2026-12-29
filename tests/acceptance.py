@@ -716,15 +716,20 @@ def identity_acceptance(stack):
     sink_script = (
         'exec perl -e \''
         'use IPC::Open2; use IO::Handle; '
-        'open2(my $out, my $in, "stdbuf -o0 openssl s_server -accept 8444 '
+        'open2(my $out, my $in, "stdbuf -o0 openssl s_server -4 -accept 0.0.0.0:8444 '
         '-cert /run/sink/server.crt -key /run/sink/server.key -quiet"); '
         'open my $log, ">>", "/run/capture/requests.log" or die $!; '
         '$log->autoflush(1); my $buf = ""; '
         'while (sysread($out, my $c, 4096)) { '
-        'print $log $c; $buf .= $c; '
-        'if ($buf =~ /logout_token=[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+/) { '
+        '$buf .= $c; '
+        'while ((my $sep = index($buf, "\\r\\n\\r\\n")) >= 0) { '
+        'my $hdr = substr($buf, 0, $sep); '
+        'my $cl = 0; if ($hdr =~ /^Content-Length:\\s*(\\d+)/mi) { $cl = int($1); } '
+        'last if length($buf) < $sep + 4 + $cl; '
+        'my $req = substr($buf, 0, $sep + 4 + $cl, ""); '
+        'print $log $req . "\\n"; '
         'syswrite($in, "HTTP/1.1 200 OK\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n"); '
-        '$buf = ""; } }\''
+        '} }\''
     )
     podman("run", "-d", "--name", sink_name, "--label", f"booeluo.fixture={stack.prefix}",
            "--pull=never", "--network", stack.identity_network, "--network-alias", "bcl-sink",
@@ -736,6 +741,15 @@ def identity_acceptance(stack):
            "--volume", f"{sink_out}:/run/capture:rw,Z",
            "--entrypoint", "/bin/sh", stack.unit("db")["Image"], "-c", sink_script)
     stack.containers.append(sink_name)
+    # Wait until bcl-sink is actually listening on TCP 8444 (0x20FC) before triggering logout delivery.
+    def bcl_sink_ready():
+        state = podman("inspect", "--format", "{{.State.Status}}", sink_name)
+        assert state == "running", f"bcl-sink exited early: {podman('logs', sink_name)}"
+        listening = podman("exec", sink_name, "perl", "-ne",
+                           "exit 0 if /^\\s*\\d+:\\s+[0-9A-F]+:20FC\\s+[0-9A-F]+:0000\\s+0A\\b/i; END { exit 1 }",
+                           "/proc/net/tcp")
+        return listening is not None
+    wait(bcl_sink_ready, timeout=20)
 
     verifier = secrets.token_urlsafe(48)
     state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -1690,6 +1704,70 @@ def lifecycle_acceptance(stack, keycloak_image=None):
                 with patch.dict(os.environ, {"SECURITY_VAULT_WORKLOADS": str(bad_path)}):
                     expect_failure(securityctl.configured_workloads, "secret_paths")
             check(True, "Workload secret_paths validation enforces exact non-overlapping paths without wildcards or traversal")
+
+            # Live containerized Gate G02: legacy providers/default -> opted-in providers/+ upgrade with reader/writer isolation
+            g02_name, g02_clients, g02_url, g02_ca = stack.vault("g02")
+            g02_ca.chmod(0o600)
+            g02_op_cert = stack.directory / "g02/operator.crt"
+            g02_op_cert.chmod(0o600)
+            g02_dir = stack.directory / "g02-unseal"
+            g02_dir.mkdir(mode=0o700)
+            g02_ca_base = stack.directory / "g02/vault-transport"
+            leaf(stack.directory / "g02/reader", "backend-reader", g02_ca_base, "clientAuth",
+                 "URI:spiffe://security.example.internal/workload/backend")
+            leaf(stack.directory / "g02/writer", "backend-writer", g02_ca_base, "clientAuth",
+                 "URI:spiffe://security.example.internal/workload/backend-writer")
+            g02_wl = stack.directory / "g02-workloads.json"
+            def write_g02_wl(paths, reader_san="spiffe://security.example.internal/workload/backend"):
+                jsonfile(g02_wl, {"workloads": [
+                    {"name": "backend-provider-reader", "uri_san": reader_san, "ca_file": str(g02_ca),
+                     "access": "read", "secret_paths": paths, "token_ttl": 900, "token_max_ttl": 1800},
+                    {"name": "backend-credential-writer", "uri_san": "spiffe://security.example.internal/workload/backend-writer",
+                     "ca_file": str(g02_ca), "access": "write_only", "secret_paths": paths,
+                     "token_ttl": 900, "token_max_ttl": 1800},
+                ]})
+            write_g02_wl(["providers/default"])
+            g02_env = env | {
+                "SECURITY_VAULT_URL": g02_url, "SECURITY_VAULT_CA": str(g02_ca),
+                "SECURITY_VAULT_OPERATOR_CERT": str(g02_op_cert),
+                "SECURITY_VAULT_OPERATOR_KEY": str(stack.directory / "g02/operator.key"),
+                "SECURITY_VAULT_WORKLOADS": str(g02_wl), "SECURITY_UNSEAL_DIR": str(g02_dir),
+            }
+            with patch.dict(os.environ, g02_env):
+                with securityctl.locked(g02_dir):
+                    securityctl.ensure_vault(g02_dir, securityctl.Vault(), bootstrap=True)
+                g02_cid = g02_clients["operator"].json("/v1/sys/health")["cluster_id"]
+                g02_writer = HTTP(g02_url, tls_context(g02_ca, stack.directory / "g02/writer"))
+                g02_reader = HTTP(g02_url, tls_context(g02_ca, stack.directory / "g02/reader"))
+                w_tok = g02_writer.json("/v1/auth/cert/login", data={"name": "backend-credential-writer"})["auth"]["client_token"]
+                g02_writer.json("/v1/kv/data/providers/default", data={"data": {"api_key": "g02-legacy"}}, token=w_tok)
+                g02_writer.json("/v1/kv/data/providers/default", 403, token=w_tok)
+                g02_writer.json("/v1/kv/data/providers/conn_7_abc", 403, data={"data": {"api_key": "denied"}}, token=w_tok)
+                write_g02_wl(["providers/+"])
+                with patch.dict(os.environ, {"SECURITY_RECONCILE_PROVIDER_PATHS": "0"}):
+                    expect_failure(lambda: securityctl.ensure_vault(g02_dir, securityctl.Vault(), bootstrap=False),
+                                   "workload roles changed")
+                write_g02_wl(["providers/+"], reader_san="spiffe://security.example.internal/workload/attacker")
+                with patch.dict(os.environ, {"SECURITY_RECONCILE_PROVIDER_PATHS": "1"}):
+                    expect_failure(lambda: securityctl.ensure_vault(g02_dir, securityctl.Vault(), bootstrap=False),
+                                   "workload roles changed")
+                write_g02_wl(["providers/+"])
+                with patch.dict(os.environ, {"SECURITY_RECONCILE_PROVIDER_PATHS": "1"}):
+                    securityctl.ensure_vault(g02_dir, securityctl.Vault(), bootstrap=False)
+                    securityctl.ensure_vault(g02_dir, securityctl.Vault(), bootstrap=False)
+                assert g02_clients["operator"].json("/v1/sys/health")["cluster_id"] == g02_cid
+                w_tok2 = g02_writer.json("/v1/auth/cert/login", data={"name": "backend-credential-writer"})["auth"]["client_token"]
+                r_tok = g02_reader.json("/v1/auth/cert/login", data={"name": "backend-provider-reader"})["auth"]["client_token"]
+                assert g02_reader.json("/v1/kv/data/providers/default?version=1", token=r_tok)["data"]["data"]["api_key"] == "g02-legacy"
+                g02_writer.json("/v1/kv/data/providers/conn_7_abc", data={"options": {"cas": 0}, "data": {"api_key": "owned-v1"}}, token=w_tok2)
+                g02_writer.json("/v1/kv/data/providers/conn_7_abc", 403, token=w_tok2)
+                g02_writer.json("/v1/kv/data/providers/conn_7_abc/nested", 403, data={"data": {"api_key": "x"}}, token=w_tok2)
+                g02_writer.json("/v1/kv/data/other/secret", 403, data={"data": {"api_key": "x"}}, token=w_tok2)
+                assert g02_reader.json("/v1/kv/data/providers/conn_7_abc?version=1", token=r_tok)["data"]["data"]["api_key"] == "owned-v1"
+                g02_reader.json("/v1/kv/data/providers/conn_7_abc", 403, data={"data": {"api_key": "forged"}}, token=r_tok)
+                g02_reader.json("/v1/kv/metadata/providers/conn_7_abc", 403, token=r_tok)
+                g02_reader.json("/v1/kv/data/providers/conn_7_abc/nested", 403, token=r_tok)
+                check(True, "OpenBao opted-in providers/default -> providers/+ upgrade preserves cluster/data and enforces reader/writer isolation")
         if keycloak_image:
             quadlet_dir = stack.directory / "quadlet-live"
             quadlet_dir.mkdir(mode=0o700)

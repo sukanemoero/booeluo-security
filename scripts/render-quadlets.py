@@ -43,6 +43,10 @@ def main():
     for service in ("auth", "db", "vault"):
         parser.add_argument(f"--{service}-runtime")
     parser.add_argument("--keycloak-image")
+    parser.add_argument("--openbao-image",
+                        help="optional digest-pinned OpenBao image override")
+    parser.add_argument("--db-image",
+                        help="optional digest-pinned Identity PostgreSQL image override")
     parser.add_argument("--vault-port", default="18200")
     parser.add_argument("--keycloak-port", default="18443")
     parser.add_argument("--ca-port", default="19000")
@@ -76,6 +80,11 @@ def main():
         parser.error("--ca-only requires standalone mode")
     if not args.ca_only and not re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", args.keycloak_image or ""):
         parser.error("pass the exact local optimized Keycloak image ID")
+    pinned_ref_re = re.compile(r"^(?:(?:sha256:)?[0-9a-f]{64}|[a-zA-Z0-9._:/-]+@sha256:[0-9a-f]{64})$")
+    if args.openbao_image and not pinned_ref_re.fullmatch(args.openbao_image):
+        parser.error("--openbao-image must be an immutable digest-pinned reference or image ID")
+    if args.db_image and not pinned_ref_re.fullmatch(args.db_image):
+        parser.error("--db-image must be an immutable digest-pinned reference or image ID")
 
     try:
         instance = validate_instance(args.instance)
@@ -222,6 +231,10 @@ def main():
             else:
                 content = content.replace("#@PLATFORM_NETWORK@\n", "")
             result = re.sub(r"@([A-Z_]+)@", lambda match: values[match.group(1)], content)
+            if template.name == "security-openbao.container.in" and args.openbao_image:
+                result = re.sub(r"^Image=.*$", f"Image={args.openbao_image}", result, count=1, flags=re.M)
+            if template.name == "security-db.container.in" and args.db_image:
+                result = re.sub(r"^Image=.*$", f"Image={args.db_image}", result, count=1, flags=re.M)
             if template.name == "security-openbao.container.in" and managed_tls:
                 result = result.replace("Exec=server -config=/run/security/bao.hcl",
                                         "Exec=server -config=/run/security/bao-pki.hcl")
