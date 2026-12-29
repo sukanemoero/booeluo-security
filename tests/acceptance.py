@@ -745,9 +745,9 @@ def identity_acceptance(stack):
     def bcl_sink_ready():
         state = podman("inspect", "--format", "{{.State.Status}}", sink_name)
         assert state == "running", f"bcl-sink exited early: {podman('logs', sink_name)}"
-        podman("exec", sink_name, "perl", "-ne",
-               "exit 0 if /^\\s*\\d+:\\s+[0-9A-F]+:20FC\\s+[0-9A-F]+:0000\\s+0A\\b/i; END { exit 1 }",
-               "/proc/net/tcp")
+        podman("exec", sink_name, "perl", "-e",
+               'open my $f, "<", "/proc/net/tcp" or exit 1; '
+               'while (<$f>) { exit 0 if /^\\s*\\d+:\\s+[0-9A-F]+:20FC\\s+[0-9A-F]+:0000\\s+0A\\b/i } exit 1')
         return True
     wait(bcl_sink_ready)
 
