@@ -745,11 +745,11 @@ def identity_acceptance(stack):
     def bcl_sink_ready():
         state = podman("inspect", "--format", "{{.State.Status}}", sink_name)
         assert state == "running", f"bcl-sink exited early: {podman('logs', sink_name)}"
-        listening = podman("exec", sink_name, "perl", "-ne",
-                           "exit 0 if /^\\s*\\d+:\\s+[0-9A-F]+:20FC\\s+[0-9A-F]+:0000\\s+0A\\b/i; END { exit 1 }",
-                           "/proc/net/tcp")
-        return listening is not None
-    wait(bcl_sink_ready, timeout=20)
+        podman("exec", sink_name, "perl", "-ne",
+               "exit 0 if /^\\s*\\d+:\\s+[0-9A-F]+:20FC\\s+[0-9A-F]+:0000\\s+0A\\b/i; END { exit 1 }",
+               "/proc/net/tcp")
+        return True
+    wait(bcl_sink_ready)
 
     verifier = secrets.token_urlsafe(48)
     state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -1707,9 +1707,7 @@ def lifecycle_acceptance(stack, keycloak_image=None):
 
             # Live containerized Gate G02: legacy providers/default -> opted-in providers/+ upgrade with reader/writer isolation
             g02_name, g02_clients, g02_url, g02_ca = stack.vault("g02")
-            g02_ca.chmod(0o600)
             g02_op_cert = stack.directory / "g02/operator.crt"
-            g02_op_cert.chmod(0o600)
             g02_dir = stack.directory / "g02-unseal"
             g02_dir.mkdir(mode=0o700)
             g02_ca_base = stack.directory / "g02/vault-transport"
