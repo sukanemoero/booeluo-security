@@ -31,6 +31,7 @@ ALLOWED_CONFIG_KEYS = frozenset({
     "SECURITY_VAULT_OPERATOR_CERT",
     "SECURITY_VAULT_OPERATOR_KEY",
     "SECURITY_VAULT_WORKLOADS",
+    "SECURITY_RECONCILE_PROVIDER_PATHS",
     "SECURITY_UNSEAL_DIR",
     "SECURITY_GPG_HOME",
     "SECURITY_GPG_FINGERPRINT",
@@ -548,6 +549,35 @@ def configured_workloads():
     return workloads
 
 
+def can_reconcile_provider_paths(state, workloads):
+    """Only migrate the exact historic two-role policy, after operator opt-in.
+
+    Reconstruct its previous digest; changes to roles, SANs, CA, TTLs or
+    unrelated paths must still go through explicit operator reconciliation.
+    """
+    if os.getenv("SECURITY_RECONCILE_PROVIDER_PATHS") != "1" or len(workloads) != 2:
+        return False
+    expected = {"backend-provider-reader": "read", "backend-credential-writer": "write_only"}
+    if {record["name"]: record["access"] for record, _ in workloads} != expected:
+        return False
+    if any(record.get("secret_paths") != ["providers/+"] for record, _ in workloads):
+        return False
+    legacy = [(record | {"secret_paths": ["providers/default"]}, pem) for record, pem in workloads]
+    return state.get("workloads_sha256") == share_digest(legacy)
+
+
+def verify_initialized_vault(directory, vault, state, shares, health):
+    if not isinstance(state, dict) or state.get("bootstrap_complete") is not True or shares is None:
+        raise Failure("initialized OpenBao without complete local state; use operator recovery")
+    if state.get("shares_sha256") != share_digest(shares):
+        raise Failure("encrypted shares differ from the bootstrap record; use operator recovery")
+    if health["sealed"]:
+        unseal(vault, GPG(), shares)
+        health = wait_for(lambda: vault.api(HEALTH), "OpenBao active node")
+    if health["sealed"] or health.get("cluster_id") != state.get("cluster_id") or not state.get("cluster_id"):
+        raise Failure("OpenBao cluster does not match local state; use operator recovery")
+
+
 def ensure_vault(directory, vault, bootstrap):
     workloads = configured_workloads()
     state = read_record(directory, "instance.json")
@@ -562,17 +592,17 @@ def ensure_vault(directory, vault, bootstrap):
         else:
             raise Failure("interrupted OpenBao bootstrap; use operator recovery")
     if health["initialized"]:
-        if not isinstance(state, dict) or state.get("bootstrap_complete") is not True or shares is None:
+        if not isinstance(state, dict):
             raise Failure("initialized OpenBao without complete local state; use operator recovery")
-        if state.get("workloads_sha256", share_digest([])) != share_digest(workloads):
+        changed = state.get("workloads_sha256", share_digest([])) != share_digest(workloads)
+        if changed and not can_reconcile_provider_paths(state, workloads):
             raise Failure("workload roles changed; reconcile the initialized instance before starting")
-        if state.get("shares_sha256") != share_digest(shares):
-            raise Failure("encrypted shares differ from the bootstrap record; use operator recovery")
-        if health["sealed"]:
-            unseal(vault, GPG(), shares)
-            health = wait_for(lambda: vault.api(HEALTH), "OpenBao active node")
-        if health["sealed"] or health.get("cluster_id") != state.get("cluster_id") or not state.get("cluster_id"):
-            raise Failure("OpenBao cluster does not match local state; use operator recovery")
+        verify_initialized_vault(directory, vault, state, shares, health)
+        if changed:
+            vault.reconcile_workloads(workloads)
+            state["workloads_sha256"] = share_digest(workloads)
+            durable_json(directory, "instance.json", state)
+            print("OpenBao: managed provider path policies reconciled")
         return
     if shares is not None or state is not None or not bootstrap:
         raise Failure("uninitialized OpenBao; local state exists or bootstrap was not requested")
@@ -1334,7 +1364,15 @@ def main():
                 state = read_record(directory, "instance.json")
                 if not isinstance(state, dict) or state.get("bootstrap_complete") is not True:
                     raise Failure("OpenBao instance is not bootstrapped; run up first")
-                Vault().reconcile_workloads(workloads)
+                if read_record(directory, "bootstrap-pending.json") is not None:
+                    raise Failure("interrupted bootstrap; use operator recovery before reconciliation")
+                vault = Vault()
+                health = wait_for(vault.health, "OpenBao listener")
+                if not health["initialized"]:
+                    raise Failure("OpenBao instance is not initialized")
+                shares = read_record(directory, "shares.json")
+                verify_initialized_vault(directory, vault, state, shares, health)
+                vault.reconcile_workloads(workloads)
                 state["workloads_sha256"] = share_digest(workloads)
                 durable_json(directory, "instance.json", state)
                 print("OpenBao: workload policies reconciled")

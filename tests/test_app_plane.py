@@ -198,5 +198,40 @@ class TestProvisionAdminIdempotence(unittest.TestCase):
             self.assertTrue(out["created"])
 
 
+class TestManagedProviderPathMigration(unittest.TestCase):
+    def test_only_exact_legacy_path_transition_with_explicit_opt_in(self):
+        workloads = [
+            ({"name": "backend-provider-reader", "access": "read", "uri_san": "spiffe://example/reader",
+              "secret_paths": ["providers/+"], "token_ttl": 900}, "reader-ca"),
+            ({"name": "backend-credential-writer", "access": "write_only", "uri_san": "spiffe://example/writer",
+              "secret_paths": ["providers/+"], "token_ttl": 900}, "writer-ca"),
+        ]
+        old = [(record | {"secret_paths": ["providers/default"]}, pem) for record, pem in workloads]
+        state = {"workloads_sha256": securityctl.share_digest(old)}
+        with mock.patch.dict(os.environ, {"SECURITY_RECONCILE_PROVIDER_PATHS": "0"}):
+            self.assertFalse(securityctl.can_reconcile_provider_paths(state, workloads))
+        with mock.patch.dict(os.environ, {"SECURITY_RECONCILE_PROVIDER_PATHS": "1"}):
+            self.assertTrue(securityctl.can_reconcile_provider_paths(state, workloads))
+            changed = [(workloads[0][0] | {"uri_san": "spiffe://example/other"}, workloads[0][1]), workloads[1]]
+            self.assertFalse(securityctl.can_reconcile_provider_paths(state, changed))
+            self.assertFalse(securityctl.can_reconcile_provider_paths(state, workloads[:1]))
+            self.assertFalse(securityctl.can_reconcile_provider_paths({"workloads_sha256": "other"}, workloads))
+
+    def test_reconciliation_requires_verified_cluster_and_share_set(self):
+        shares = ["fixture-1", "fixture-2", "fixture-3"]
+        state = {"bootstrap_complete": True, "cluster_id": "expected",
+                 "shares_sha256": securityctl.share_digest(shares)}
+        vault = mock.Mock()
+        for health, current_shares in [
+            ({"sealed": False, "cluster_id": "other"}, shares),
+            ({"sealed": False, "cluster_id": "expected"}, ["other"]),
+        ]:
+            with self.assertRaises(securityctl.Failure):
+                securityctl.verify_initialized_vault(Path("/fixture"), vault, state, current_shares, health)
+        securityctl.verify_initialized_vault(Path("/fixture"), vault, state, shares,
+                                           {"sealed": False, "cluster_id": "expected"})
+        vault.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
